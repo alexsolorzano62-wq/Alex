@@ -5,6 +5,7 @@ import ListaClientes, { type ResumenCliente } from "@/components/ListaClientes";
 import { traerClientes, traerPrestamos } from "@/lib/datos";
 import { resolver } from "@/lib/agregados";
 import { hoyISO } from "@/lib/fechas";
+import { cuentaDe } from "@/lib/historial";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Clientes" };
@@ -14,10 +15,9 @@ export default async function ClientesPage() {
   const resueltos = resolver(prestamos, hoyISO());
 
   const filas: ResumenCliente[] = clientes.map((cliente) => {
-    const suyos = resueltos.filter(
-      ({ prestamo }) =>
-        prestamo.cliente_id === cliente.id && prestamo.estado === "vigente"
-    );
+    const todos = resueltos.filter(({ prestamo }) => prestamo.cliente_id === cliente.id);
+    const suyos = todos.filter(({ prestamo }) => prestamo.estado === "vigente");
+    const cuenta = cuentaDe(todos);
 
     return {
       id: cliente.id,
@@ -26,6 +26,8 @@ export default async function ClientesPage() {
       enLaCalle: suyos.reduce((acc, { datos }) => acc + datos.capital, 0),
       prestamosVigentes: suyos.length,
       tieneVencido: suyos.some(({ datos }) => datos.vencido),
+      prestado: cuenta.prestado,
+      resultado: cuenta.resultado,
     };
   });
 

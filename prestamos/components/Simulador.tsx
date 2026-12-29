@@ -33,10 +33,8 @@ export default function Simulador() {
   const mensaje = [
     `Préstamo de ${plata(capitalNum)}`,
     "",
-    ...semanales.map(
-      (plan) =>
-        `${plan.semanas} semanas de ${plata(plan.cuota)} — total ${plata(plan.total)}`
-    ),
+    // Sin el total: es información tuya, como en el resto de los mensajes.
+    ...semanales.map((plan) => `${plan.semanas} semanas de ${plata(plan.cuota)}`),
   ].join("\n");
 
   return (

@@ -3,11 +3,11 @@ import { cuotaSemanal } from "@/lib/planes";
 import {
   datosFrecuencia,
   frecuenciaDe,
+  diaPactado,
   siguienteVencimiento,
   vencimientoAnterior,
 } from "@/lib/periodos";
-import type { Frecuencia } from "@/lib/types";
-import type { Modalidad, Pago, Prestamo } from "@/lib/types";
+import type { Capitalizacion, Frecuencia, Modalidad, Pago, Prestamo } from "@/lib/types";
 
 /** Dias antes del vencimiento en los que un prestamo empieza a avisar. */
 export const DIAS_AVISO = 7;
@@ -31,6 +31,10 @@ export type ResumenPrestamo = {
   interes: number;
   /** Lo que tiene que pagar hoy para saldar todo. */
   aDevolver: number;
+  /** De eso, cuanto es interes. Siempre `aDevolver - capital`. */
+  interesPendiente: number;
+  /** Lo que corresponde cobrarle la proxima vez: una cuota, o el interes del mes. */
+  proximoCobro: number;
   /** Cuanto cobraste de este prestamo hasta ahora. */
   cobrado: number;
   /** Cuanto de lo cobrado ya volvio a cubrir lo que pusiste. */
@@ -40,6 +44,8 @@ export type ResumenPrestamo = {
   cuotaMonto: number | null;
   cuotasPagadas: number;
   cuotasTotal: number | null;
+  /** Cuantos cobros faltan para terminar el plan. Cero si no tiene cuotas. */
+  cuotasRestantes: number;
   /** Negativo si ya vencio. */
   diasParaVencer: number;
   /** Cuantas cuotas deberia haber pagado y no pago. Solo en los planes. */
@@ -47,7 +53,6 @@ export type ResumenPrestamo = {
   /** Cuanto del plan lleva pagado, de 0 a 100. Null si no tiene cuotas. */
   avance: number | null;
   /** Ya cobraste al menos lo que prestaste: de aca en mas todo es ganancia. */
-  /** Ya cobraste al menos lo que prestaste. */
   recuperado: boolean;
   /** Cuanto falta cobrar para recuperar lo prestado. Cero si ya se recupero. */
   faltaRecuperar: number;
@@ -73,9 +78,16 @@ export function calcularPlan(datos: {
   totalManual?: number | null;
   /** Cuota escrita a mano, para plazos semanales fuera de la lista. */
   cuotaManual?: number | null;
-  /** Solo en "personalizado": cada cuánto paga y por cuántos meses. */
+  /**
+   * Solo en "personalizado": cada cuánto paga y cuántas veces. Si no viene la
+   * cantidad de cuotas, sale del plazo en meses.
+   */
   frecuencia?: Frecuencia | null;
   plazoMeses?: number | null;
+  /** Solo en "personalizado": si la tasa es por mes o por el plan entero. */
+  tasaPor?: "mes" | "plan";
+  /** Solo en "personalizado": a cuánto se redondea la cuota. */
+  redondeo?: number | null;
 }): { interes: number; total: number; cuotaMonto: number | null } {
   const capital = pesos(datos.capital);
 
@@ -85,22 +97,36 @@ export function calcularPlan(datos: {
   }
 
   if (datos.modalidad === "personalizado") {
-    const meses = Math.max(1, datos.plazoMeses ?? 1);
     const { porMes } = datosFrecuencia(datos.frecuencia ?? "mensual");
-    const cantidad = Math.max(1, Math.round(meses * porMes));
+    const cantidad = Math.max(
+      1,
+      datos.cuotas ?? Math.round(Math.max(1, datos.plazoMeses ?? 1) * porMes)
+    );
 
-    // Interés simple sobre el plazo: la tasa es por mes y no se capitaliza.
-    const total = pesos(capital * (1 + (datos.tasa / 100) * meses));
+    // Se pacto el numero final: ese no se toca. La cuota es la division y, si no
+    // da justa, la ultima lleva la diferencia.
+    if (datos.totalManual != null && datos.totalManual > 0) {
+      const total = pesos(datos.totalManual);
+      return { interes: total - capital, total, cuotaMonto: cuotaPara(total, cantidad) };
+    }
 
-    // La cuota se redondea al cien y el total sale de ella, así el número que
-    // se le dice al cliente es exactamente el que va a pagar.
-    const cuota =
-      datos.cuotaManual && datos.cuotaManual > 0
-        ? pesos(datos.cuotaManual)
-        : Math.round(total / cantidad / 100) * 100;
-    const totalReal = pesos(cuota * cantidad);
+    // Se pacto la cuota: el total sale de multiplicarla.
+    if (datos.cuotaManual != null && datos.cuotaManual > 0) {
+      const cuota = pesos(datos.cuotaManual);
+      return { interes: cuota * cantidad - capital, total: cuota * cantidad, cuotaMonto: cuota };
+    }
 
-    return { interes: totalReal - capital, total: totalReal, cuotaMonto: cuota };
+    // Interés simple: por mes, son los meses que dura el plan —seis cuotas
+    // semanales son un mes y medio—; por plan, se aplica una sola vez.
+    const veces = datos.tasaPor === "plan" ? 1 : cantidad / porMes;
+    const total = pesos(capital * (1 + (datos.tasa / 100) * veces));
+
+    // La cuota se redondea y el total sale de ella, así el número que se le dice
+    // al cliente es exactamente el que va a pagar. Si el redondeo es más grande
+    // que la cuota misma, se la deja sin redondear antes que en cero.
+    const redondeo = datos.redondeo ?? 100;
+    const cuota = Math.round(total / cantidad / redondeo) * redondeo || pesos(total / cantidad);
+    return { interes: cuota * cantidad - capital, total: cuota * cantidad, cuotaMonto: cuota };
   }
 
   if (datos.modalidad === "semanal") {
@@ -122,8 +148,18 @@ export function calcularPlan(datos: {
   return {
     interes: total - capital,
     total,
-    cuotaMonto: pesos(total / cuotas),
+    cuotaMonto: cuotaPara(total, cuotas),
   };
+}
+
+/**
+ * La cuota de un total que ya está cerrado, repartido en `cantidad` pagos.
+ *
+ * Nunca es cero: con un total chico en muchas cuotas la división redondea para
+ * abajo y dejaría un plan que no cobra nada hasta el último día.
+ */
+function cuotaPara(total: number, cantidad: number): number {
+  return Math.max(1, pesos(total / cantidad));
 }
 
 /**
@@ -166,6 +202,7 @@ export function resumen(
   let interes: number;
   let aDevolver: number;
   let cuotasPagadas = 0;
+  let cuotasRestantes = 0;
 
   if (prestamo.modalidad === "mensual") {
     capital = pesos(prestamo.capital_actual);
@@ -186,6 +223,24 @@ export function resumen(
     aDevolver = 0;
   }
 
+  if (prestamo.modalidad !== "mensual" && aDevolver > 0) {
+    // Mandan los pesos y no el contador: si en la ultima cuota pago menos, le
+    // queda una por el resto; si fue pagando de mas, le quedan menos.
+    const cuota = pesos(prestamo.cuota_monto ?? 0);
+    const porContar = Math.max(1, (prestamo.cuotas_total ?? 0) - cuotasPagadas);
+    cuotasRestantes =
+      cuota > 0 ? Math.min(porContar, Math.ceil(aDevolver / cuota)) : porContar;
+  }
+
+  // La ultima cuota es siempre lo que falta, hasta el ultimo peso.
+  const proximoCobro = cerrado
+    ? 0
+    : prestamo.modalidad === "mensual"
+      ? interes
+      : cuotasRestantes <= 1
+        ? aDevolver
+        : pesos(prestamo.cuota_monto ?? 0);
+
   const estadoVisual: EstadoVisual =
     prestamo.estado === "pagado"
       ? "pagado"
@@ -205,17 +260,17 @@ export function resumen(
   let montoAtrasado = 0;
   if (prestamo.modalidad !== "mensual" && vencido) {
     const frecuencia = frecuenciaDe(prestamo);
-    const restantes = Math.max(0, (prestamo.cuotas_total ?? 0) - cuotasPagadas);
+    const dia = diaPactado(prestamo);
     let fecha = prestamo.fecha_vencimiento;
-    while (cuotasAtrasadas < restantes && fecha <= hoy) {
+    while (cuotasAtrasadas < cuotasRestantes && fecha <= hoy) {
       cuotasAtrasadas++;
-      fecha = siguienteVencimiento(fecha, frecuencia);
+      fecha = siguienteVencimiento(fecha, frecuencia, dia);
     }
     // Si se le pasaron todas las que le quedaban, debe exactamente el saldo:
     // la ultima cuota carga el resto de la division y no vale lo mismo que el
     // resto. Si todavia le quedan por vencer, son cuotas enteras.
     montoAtrasado =
-      cuotasAtrasadas === restantes
+      cuotasAtrasadas === cuotasRestantes
         ? aDevolver
         : pesos(cuotasAtrasadas * (prestamo.cuota_monto ?? 0));
   }
@@ -224,6 +279,8 @@ export function resumen(
     capital,
     interes,
     aDevolver,
+    interesPendiente: cerrado ? 0 : pesos(aDevolver - capital),
+    proximoCobro,
     avance:
       prestamo.cuotas_total && prestamo.cuotas_total > 0
         ? Math.min(100, Math.round((cuotasPagadas / prestamo.cuotas_total) * 100))
@@ -238,6 +295,7 @@ export function resumen(
     cuotaMonto: prestamo.cuota_monto,
     cuotasPagadas,
     cuotasTotal: prestamo.cuotas_total,
+    cuotasRestantes,
     diasParaVencer,
     vencido,
     estadoVisual,
@@ -249,7 +307,9 @@ export function resumen(
  * corre un mes. Es la renovacion clasica de la planilla.
  */
 export function renovar(prestamo: Prestamo): { fecha_vencimiento: string } {
-  return { fecha_vencimiento: sumarMeses(prestamo.fecha_vencimiento, 1) };
+  return {
+    fecha_vencimiento: sumarMeses(prestamo.fecha_vencimiento, 1, diaPactado(prestamo)),
+  };
 }
 
 /**
@@ -263,8 +323,91 @@ export function capitalizar(prestamo: Prestamo): {
   const interes = pesos((prestamo.capital_actual * prestamo.tasa_mensual) / 100);
   return {
     capital_actual: pesos(prestamo.capital_actual + interes),
-    fecha_vencimiento: sumarMeses(prestamo.fecha_vencimiento, 1),
+    fecha_vencimiento: sumarMeses(prestamo.fecha_vencimiento, 1, diaPactado(prestamo)),
   };
+}
+
+/** Lo que `capitalizar` cambia, mas la anotacion de cuando y cuanto fue. */
+export function capitalizarYAnotar(
+  prestamo: Prestamo,
+  fecha: string
+): ReturnType<typeof capitalizar> & { capitalizaciones: Capitalizacion[] } {
+  const cambios = capitalizar(prestamo);
+  return {
+    ...cambios,
+    capitalizaciones: [
+      ...(prestamo.capitalizaciones ?? []),
+      { fecha, interes: pesos(cambios.capital_actual - prestamo.capital_actual) },
+    ],
+  };
+}
+
+/**
+ * Deshace el ultimo «no pago este mes». Solo el ultimo: los de antes ya
+ * sumaron interes sobre interes y sacar uno del medio no da un numero cierto.
+ */
+export function deshacerCapitalizacion(prestamo: Prestamo): Partial<Prestamo> | null {
+  const anotadas = prestamo.capitalizaciones ?? [];
+  const ultima = anotadas[anotadas.length - 1];
+  if (!ultima || prestamo.estado !== "vigente") return null;
+
+  const capital = pesos(prestamo.capital_actual - ultima.interes);
+  if (capital < 0) return null;
+
+  return {
+    capital_actual: capital,
+    fecha_vencimiento: sumarMeses(prestamo.fecha_vencimiento, -1, diaPactado(prestamo)),
+    capitalizaciones: anotadas.slice(0, -1),
+  };
+}
+
+/** Todo el interes anotado que se sumo al capital. */
+function capitalizado(prestamo: Prestamo): number {
+  return pesos(
+    (prestamo.capitalizaciones ?? []).reduce((acc, { interes }) => acc + interes, 0)
+  );
+}
+
+/**
+ * Suma el interes al capital, mes tras mes, hasta que se cumpla la condicion.
+ *
+ * Sirve para reconstruir los meses sin pagar de antes de la migracion 0008, que
+ * no quedaban anotados. Null si ningun numero de meses da justo: en ese caso no
+ * se adivina.
+ */
+export function buscarCapitalizacion(
+  desde: number,
+  tasa: number,
+  cumple: (capital: number, interes: number) => boolean
+): { meses: number; capital: number } | null {
+  let capital = pesos(desde);
+  for (let meses = 0; meses <= 60; meses++) {
+    const interes = pesos((capital * tasa) / 100);
+    if (cumple(capital, interes)) return { meses, capital };
+    if (interes <= 0) return null;
+    capital = pesos(capital + interes);
+  }
+  return null;
+}
+
+/**
+ * El interes que se sumo al capital y no quedo anotado.
+ *
+ * Antes de la migracion 0008 «no pago este mes» subia el capital sin dejar
+ * rastro. En un prestamo abierto se puede deducir, porque el capital de hoy es
+ * lo prestado, mas lo que se sumo, menos lo que entrego a cuenta.
+ */
+export function capitalizadoSinAnotar(prestamo: Prestamo, pagos: Pago[]): number {
+  if (prestamo.modalidad !== "mensual" || prestamo.estado !== "vigente") return 0;
+  return Math.max(
+    0,
+    pesos(
+      prestamo.capital_actual +
+        sumar(pagos, ["capital"]) -
+        prestamo.capital_inicial -
+        capitalizado(prestamo)
+    )
+  );
 }
 
 /**
@@ -296,6 +439,23 @@ export function repartirCobros(
 }
 
 /**
+ * ¿Estos cobros dejan el préstamo terminado?
+ *
+ * Un plan termina cuando entró todo lo que se pactó, no cuando se llega a la
+ * última cuota: si en esa pagó menos, el resto se sigue debiendo. «Saldó todo»
+ * lo cierra siempre, aunque se haya arreglado por otro monto.
+ */
+export function quedaCerrado(
+  prestamo: Pick<Prestamo, "modalidad" | "total_a_devolver">,
+  pagos: Pick<Pago, "tipo" | "monto">[]
+): boolean {
+  if (pagos.some((pago) => pago.tipo === "total")) return true;
+  if (prestamo.modalidad === "mensual") return false;
+  const cobrado = pesos(pagos.reduce((acc, pago) => acc + pago.monto, 0));
+  return cobrado > 0 && cobrado >= pesos(prestamo.total_a_devolver ?? 0);
+}
+
+/**
  * Lo que un cobro le cambia al préstamo.
  *
  * `pagosPrevios` son los cobros que ya tenía antes de este.
@@ -307,28 +467,28 @@ export function aplicarPago(
 ): Partial<Prestamo> {
   const cambios: Partial<Prestamo> = {};
 
+  if (quedaCerrado(prestamo, [...pagosPrevios, pago])) {
+    return { estado: "pagado", capital_actual: 0 };
+  }
+
   if (pago.tipo === "interes") {
     // Cobró el interés: el capital queda igual y corre otro mes.
-    cambios.fecha_vencimiento = sumarMeses(prestamo.fecha_vencimiento, 1);
+    cambios.fecha_vencimiento = renovar(prestamo).fecha_vencimiento;
   } else if (pago.tipo === "capital") {
     const capitalNuevo = Math.max(0, pesos(prestamo.capital_actual - pago.monto));
     cambios.capital_actual = capitalNuevo;
     if (capitalNuevo === 0) cambios.estado = "pagado";
   } else if (pago.tipo === "cuota") {
-    const cuotasPagadas =
-      pagosPrevios.filter((otro) => otro.tipo === "cuota").length + 1;
-    if (cuotasPagadas >= (prestamo.cuotas_total ?? 1)) {
-      cambios.estado = "pagado";
-      cambios.capital_actual = 0;
-    } else {
+    // La última del plan no corre la fecha: si pagó menos, el resto se debe
+    // desde ese mismo día.
+    const numero = pagosPrevios.filter((otro) => otro.tipo === "cuota").length + 1;
+    if (numero < (prestamo.cuotas_total ?? 1)) {
       cambios.fecha_vencimiento = siguienteVencimiento(
         prestamo.fecha_vencimiento,
-        frecuenciaDe(prestamo)
+        frecuenciaDe(prestamo),
+        diaPactado(prestamo)
       );
     }
-  } else if (pago.tipo === "total") {
-    cambios.estado = "pagado";
-    cambios.capital_actual = 0;
   }
 
   return cambios;
@@ -351,33 +511,59 @@ export function revertirPago(
 ): Partial<Prestamo> {
   const cambios: Partial<Prestamo> = {};
   const estabaCerrado = prestamo.estado === "pagado";
+  // Si lo que queda alcanza para darlo por terminado, sigue terminado: borrar
+  // una cuota cargada de más no reabre un préstamo que después se saldó.
+  // Y en el interés mensual, un interés de menos tampoco: lo cerró otro cobro.
+  const sigueCerrado =
+    estabaCerrado && (pago.tipo === "interes" || quedaCerrado(prestamo, pagosRestantes));
+  const atras = () =>
+    vencimientoAnterior(
+      prestamo.fecha_vencimiento,
+      frecuenciaDe(prestamo),
+      diaPactado(prestamo)
+    );
 
-  // El capital que correspondía antes de que este cobro lo pusiera en cero.
-  // Las entregas a cuenta que sigan vivas se descuentan igual.
-  const capitalSinEsteCobro = () =>
-    Math.max(0, pesos(prestamo.capital_inicial - sumar(pagosRestantes, ["capital"])));
+  if (estabaCerrado && !sigueCerrado) {
+    // Al cerrarse, el capital pasó a cero. Vuelve a lo prestado, más lo que se
+    // le sumó por meses sin pagar, menos las entregas a cuenta que siguen vivas.
+    const capital = Math.max(
+      0,
+      pesos(
+        prestamo.capital_inicial +
+          capitalizado(prestamo) -
+          sumar(pagosRestantes, ["capital"])
+      )
+    );
+    // Si hubo meses sin pagar de cuando no se anotaban, el monto con el que lo
+    // saldó los delata: es ese capital más grande con su interés.
+    const deducido =
+      pago.tipo === "total" &&
+      prestamo.modalidad === "mensual" &&
+      !prestamo.capitalizaciones?.length
+        ? buscarCapitalizacion(
+            capital,
+            prestamo.tasa_mensual,
+            (monto, interes) => pesos(monto + interes) === pesos(pago.monto)
+          )
+        : null;
+    cambios.estado = "vigente";
+    cambios.capital_actual = deducido?.capital ?? capital;
+  } else if (!estabaCerrado && pago.tipo === "capital") {
+    cambios.capital_actual = pesos(prestamo.capital_actual + pago.monto);
+  }
 
   if (pago.tipo === "interes") {
     // Cobró el interés y el vencimiento se había corrido un mes: vuelve atrás.
-    cambios.fecha_vencimiento = sumarMeses(prestamo.fecha_vencimiento, -1);
-  } else if (pago.tipo === "capital") {
-    cambios.capital_actual = pesos(prestamo.capital_actual + pago.monto);
-    if (estabaCerrado) cambios.estado = "vigente";
+    cambios.fecha_vencimiento = atras();
   } else if (pago.tipo === "cuota") {
-    if (estabaCerrado) {
-      // Esta cuota había cerrado el plan. Al registrarla no se corrió el
-      // vencimiento, así que solo hay que volver a abrirlo.
-      cambios.estado = "vigente";
-      cambios.capital_actual = capitalSinEsteCobro();
-    } else {
-      cambios.fecha_vencimiento = vencimientoAnterior(
-        prestamo.fecha_vencimiento,
-        frecuenciaDe(prestamo)
-      );
+    // La cuota que cerró el plan no había corrido la fecha, y las que se
+    // cobraron por el resto de la última tampoco.
+    const quedan = pagosRestantes.filter((otro) => otro.tipo === "cuota").length;
+    const cerroUnaCuota =
+      estabaCerrado && !pagosRestantes.some((otro) => otro.tipo === "total");
+    if (!cerroUnaCuota && quedan + 1 < (prestamo.cuotas_total ?? 1)) {
+      cambios.fecha_vencimiento = atras();
     }
-  } else if (pago.tipo === "total") {
-    cambios.estado = "vigente";
-    cambios.capital_actual = capitalSinEsteCobro();
   }
 
   return cambios;

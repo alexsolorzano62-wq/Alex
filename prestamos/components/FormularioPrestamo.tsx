@@ -1,16 +1,26 @@
 "use client";
 
-import { useActionState, useState } from "react";
+import { startTransition, useActionState, useMemo, useState } from "react";
 import Link from "next/link";
 import { crearPrestamo } from "@/app/acciones";
 import CampoTexto, { claseInput } from "@/components/CampoTexto";
-import { calcularPlan, tasaImplicita } from "@/lib/calc";
-import { formatFecha, hoyISO, sumarMeses, sumarSemanas } from "@/lib/fechas";
-import { parsearPesos, parsearTasa } from "@/lib/parseo";
+import CronogramaPlan from "@/components/CronogramaPlan";
+import { cronogramaDe, resolver } from "@/lib/agregados";
+import {
+  armarPrestamo,
+  mesesDelPlan,
+  PRECIOS,
+  REDONDEOS,
+  vencimientoDeSiempre,
+  type Precio,
+} from "@/lib/armado";
+import { tasaImplicita } from "@/lib/calc";
+import { formatFecha, hoyISO } from "@/lib/fechas";
 import { plata, porcentaje } from "@/lib/format";
+import { parsearPesos } from "@/lib/parseo";
+import { FRECUENCIAS, frecuenciaDe, textoCuotas } from "@/lib/periodos";
 import { cuotaSemanal, SEMANAS_CON_PLAN } from "@/lib/planes";
-import type { Cliente, Frecuencia, Modalidad } from "@/lib/types";
-import { datosFrecuencia, FRECUENCIAS, siguienteVencimiento, textoCuotas } from "@/lib/periodos";
+import type { Cliente, Modalidad, PrestamoConCliente } from "@/lib/types";
 
 const MODALIDADES: { valor: Modalidad; titulo: string; detalle: string }[] = [
   {
@@ -31,84 +41,96 @@ const MODALIDADES: { valor: Modalidad; titulo: string; detalle: string }[] = [
   {
     valor: "personalizado",
     titulo: "Plan personalizado",
-    detalle: "Ponés la tasa por mes y cada cuánto paga",
+    detalle: "Elegís cuántas cuotas, cada cuánto, desde cuándo y a qué precio",
   },
 ];
+
+/** "8, 10, 12, 16 y 20" */
+const SEMANAS_EN_LISTA = `${SEMANAS_CON_PLAN.slice(0, -1).join(", ")} y ${SEMANAS_CON_PLAN[SEMANAS_CON_PLAN.length - 1]}`;
+
+/** «1 mes», «1,5 meses», «0,7 meses». */
+function textoMeses(meses: number): string {
+  const redondeado = Math.round(meses * 10) / 10;
+  return `${redondeado.toLocaleString("es-AR")} ${redondeado === 1 ? "mes" : "meses"}`;
+}
 
 export default function FormularioPrestamo({
   clientes,
   inicial,
 }: {
   clientes: Cliente[];
-  /** Valores que llegan del simulador, ya elegidos. */
-  inicial?: { capital?: string; modalidad?: Modalidad; semanas?: string };
+  /** Valores que llegan del simulador o de la ficha de un cliente. */
+  inicial?: { cliente?: string; capital?: string; modalidad?: Modalidad; semanas?: string };
 }) {
   const [estado, accion, enviando] = useActionState(crearPrestamo, undefined);
 
-  const [modalidad, setModalidad] = useState<Modalidad>(inicial?.modalidad ?? "mensual");
-  // El simulador manda el monto en crudo por la URL; acá se muestra con puntos.
-  const [capital, setCapital] = useState(() => {
-    const desdeSimulador = parsearPesos(inicial?.capital);
-    return desdeSimulador ? desdeSimulador.toLocaleString("es-AR") : "";
+  // Un solo estado con los mismos nombres que viajan al servidor: así la vista
+  // previa y lo que se guarda leen exactamente lo mismo.
+  const [campos, setCampos] = useState<Record<string, string>>(() => {
+    // El simulador manda el monto en crudo por la URL; acá se muestra con puntos.
+    const capital = parsearPesos(inicial?.capital);
+    const semanas = inicial?.semanas ?? String(SEMANAS_CON_PLAN[0]);
+    const enLista = SEMANAS_CON_PLAN.some((n) => String(n) === semanas);
+
+    return {
+      cliente_id: clientes.some(({ id }) => id === inicial?.cliente)
+        ? inicial!.cliente!
+        : "",
+      modalidad: inicial?.modalidad ?? "mensual",
+      capital: capital ? capital.toLocaleString("es-AR") : "",
+      tasa: "30",
+      fecha_inicio: hoyISO(),
+      primer_vencimiento: "",
+      plazo_meses: "1",
+      cuotas: "3",
+      semanas: enLista ? semanas : "otro",
+      semanas_otro: enLista ? "" : semanas,
+      frecuencia: "semanal",
+      cada_dias: "10",
+      cantidad: "4",
+      precio: "mes",
+      redondeo: "100",
+      total_manual: "",
+      cuota_manual: "",
+      observacion: "",
+    };
   });
-  const [tasa, setTasa] = useState("30");
-  const [fechaInicio, setFechaInicio] = useState(hoyISO());
-  const [plazoMeses, setPlazoMeses] = useState("1");
-  const [cuotas, setCuotas] = useState("3");
-  const [semanas, setSemanas] = useState(inicial?.semanas ?? String(SEMANAS_CON_PLAN[0]));
-  const [totalManual, setTotalManual] = useState("");
-  const [cuotaManual, setCuotaManual] = useState("");
-  const [frecuencia, setFrecuencia] = useState<Frecuencia>("semanal");
 
-  const capitalNum = parsearPesos(capital) ?? 0;
-  const tasaNum = parsearTasa(tasa) ?? 0;
-  const cuotasNum = Number(cuotas) || 1;
-  const semanasNum = Number(semanas) || 1;
-  const totalManualNum = parsearPesos(totalManual);
-  const cuotaManualNum = parsearPesos(cuotaManual);
+  const poner = (cambios: Record<string, string>) =>
+    setCampos((previos) => ({ ...previos, ...cambios }));
+  /** Las propiedades de un campo controlado; `extra` borra lo que deja de valer. */
+  const campo = (nombre: string, extra: Record<string, string> = {}) => ({
+    name: nombre,
+    value: campos[nombre],
+    onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
+      poner({ [nombre]: e.target.value, ...extra }),
+    className: claseInput,
+  });
 
-  const esSemanal = modalidad === "semanal";
-  const esPersonalizado = modalidad === "personalizado";
-  const mesesNum = Math.max(1, Number(plazoMeses) || 1);
-
-  // En un plan personalizado la cantidad de cuotas sale del plazo y de cada
-  // cuánto paga: 3 meses cobrando por semana son 12 cuotas.
-  const cuotasDelPlan = Math.max(
-    1,
-    Math.round(mesesNum * datosFrecuencia(frecuencia).porMes)
-  );
-  const cantidad = esSemanal
-    ? semanasNum
-    : esPersonalizado
-      ? cuotasDelPlan
-      : cuotasNum;
+  const modalidad = campos.modalidad as Modalidad;
+  const precio = campos.precio as Precio;
+  const capital = parsearPesos(campos.capital) ?? 0;
+  const deSiempre = vencimientoDeSiempre((nombre) => campos[nombre]);
 
   // Lo mismo que va a quedar guardado, calculado mientras escribís.
-  const plan = calcularPlan({
-    modalidad,
-    capital: capitalNum,
-    tasa: tasaNum,
-    cuotas: cantidad,
-    totalManual: totalManualNum,
-    cuotaManual: cuotaManualNum,
-    frecuencia,
-    plazoMeses: mesesNum,
-  });
+  const armado = useMemo(() => armarPrestamo((nombre) => campos[nombre]), [campos]);
+  const fila = armado.fila;
 
-  const deLista = esSemanal ? cuotaSemanal(capitalNum, semanasNum) : null;
-
-  const vencimiento = esSemanal
-    ? sumarSemanas(fechaInicio || hoyISO(), 1)
-    : esPersonalizado
-      ? siguienteVencimiento(fechaInicio || hoyISO(), frecuencia)
-      : sumarMeses(fechaInicio || hoyISO(), modalidad === "cuotas" ? 1 : mesesNum);
-
-  const tasaReal =
-    modalidad === "mensual"
-      ? tasaNum
-      : capitalNum > 0
-        ? tasaImplicita(capitalNum, plan.total)
-        : 0;
+  // El cronograma sale del mismo código que usa la ficha del préstamo.
+  const cronograma = useMemo(() => {
+    if (!fila || fila.modalidad === "mensual") return [];
+    const vista: PrestamoConCliente = {
+      ...fila,
+      id: "vista-previa",
+      cliente_id: "",
+      estado: "vigente",
+      observacion: null,
+      created_at: "",
+      cliente: { id: "", nombre: "", telefono: null },
+      pagos: [],
+    };
+    return cronogramaDe(resolver([vista], fila.fecha_inicio)[0], fila.fecha_inicio);
+  }, [fila]);
 
   if (clientes.length === 0) {
     return (
@@ -126,14 +148,35 @@ export default function FormularioPrestamo({
     );
   }
 
+  const deLista =
+    modalidad === "semanal" ? cuotaSemanal(capital, Number(campos.semanas) || 0) : null;
+  const ultima = cronograma[cronograma.length - 1];
+  const meses =
+    fila?.cuotas_total != null ? mesesDelPlan(fila.cuotas_total, frecuenciaDe(fila)) : null;
+  const tasaReal =
+    armado.fila && fila
+      ? fila.modalidad === "mensual"
+        ? fila.tasa_mensual
+        : tasaImplicita(fila.capital_inicial, armado.total)
+      : 0;
+
   return (
-    <form action={accion} className="space-y-4">
+    <form
+      action={accion}
+      // Mandarlo a mano evita que React vacíe el formulario cuando el servidor
+      // devuelve un error: los desplegables volvían a su primera opción y el
+      // segundo intento podía guardar otro plan.
+      onSubmit={(evento) => {
+        evento.preventDefault();
+        const datos = new FormData(evento.currentTarget);
+        startTransition(() => accion(datos));
+      }}
+      className="space-y-4"
+    >
       <input type="hidden" name="modalidad" value={modalidad} />
-      {esSemanal && <input type="hidden" name="cuotas" value={semanas} />}
-      {esPersonalizado && <input type="hidden" name="frecuencia" value={frecuencia} />}
 
       <CampoTexto etiqueta="Cliente">
-        <select name="cliente_id" required className={claseInput} defaultValue="">
+        <select {...campo("cliente_id")} required>
           <option value="" disabled>
             Elegí el cliente
           </option>
@@ -154,7 +197,14 @@ export default function FormularioPrestamo({
             <button
               key={opcion.valor}
               type="button"
-              onClick={() => setModalidad(opcion.valor)}
+              onClick={() =>
+                poner({
+                  modalidad: opcion.valor,
+                  cuota_manual: "",
+                  total_manual: "",
+                  primer_vencimiento: "",
+                })
+              }
               aria-pressed={modalidad === opcion.valor}
               className={`block w-full rounded-xl border px-3 py-2.5 text-left ${
                 modalidad === opcion.valor
@@ -165,135 +215,39 @@ export default function FormularioPrestamo({
               <span className="block text-sm font-semibold text-slate-800 dark:text-slate-200">
                 {opcion.titulo}
               </span>
-              <span className="block text-[11px] text-slate-600 dark:text-slate-400">{opcion.detalle}</span>
+              <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                {opcion.detalle}
+              </span>
             </button>
           ))}
         </div>
       </div>
 
       <CampoTexto etiqueta="Monto que prestás">
-        <input
-          name="capital"
-          value={capital}
-          onChange={(e) => setCapital(e.target.value)}
-          inputMode="decimal"
-          placeholder="200.000"
-          required
-          className={claseInput}
-        />
+        <input {...campo("capital")} inputMode="decimal" placeholder="200.000" required />
       </CampoTexto>
 
-      <div className={esSemanal ? "" : "grid grid-cols-2 gap-3"}>
-        {!esSemanal && (
-          <CampoTexto
-            etiqueta={modalidad === "cuotas" ? "Tasa del plan %" : "Tasa mensual %"}
-          >
-            <input
-              name="tasa"
-              value={tasa}
-              onChange={(e) => setTasa(e.target.value)}
-              inputMode="decimal"
-              placeholder="30"
-              className={claseInput}
-            />
-          </CampoTexto>
-        )}
-
-        <CampoTexto etiqueta="Fecha de inicio">
-          <input
-            name="fecha_inicio"
-            type="date"
-            value={fechaInicio}
-            onChange={(e) => setFechaInicio(e.target.value)}
-            required
-            className={claseInput}
-          />
-        </CampoTexto>
-      </div>
-
-      {esPersonalizado && (
-        <>
-          <div className="grid grid-cols-2 gap-3">
-            <CampoTexto etiqueta="Paga cada">
-              <select
-                value={frecuencia}
-                onChange={(e) => {
-                  setFrecuencia(e.target.value as Frecuencia);
-                  setCuotaManual("");
-                }}
-                className={claseInput}
-              >
-                {FRECUENCIAS.map((opcion) => (
-                  <option key={opcion.valor} value={opcion.valor}>
-                    {opcion.titulo}
-                  </option>
-                ))}
-              </select>
-            </CampoTexto>
-
-            <CampoTexto etiqueta="Durante">
-              <select
-                name="plazo_meses"
-                value={plazoMeses}
-                onChange={(e) => {
-                  setPlazoMeses(e.target.value);
-                  setCuotaManual("");
-                }}
-                className={claseInput}
-              >
-                {[1, 2, 3, 4, 5, 6, 8, 9, 10, 12].map((meses) => (
-                  <option key={meses} value={meses}>
-                    {meses === 1 ? "1 mes" : `${meses} meses`}
-                  </option>
-                ))}
-              </select>
-            </CampoTexto>
-          </div>
-
-          <CampoTexto
-            etiqueta="Cuota"
-            ayuda={`Son ${textoCuotas(cuotasDelPlan, frecuencia)}. La calculo sola, pero podés pisarla.`}
-          >
-            <input
-              name="cuota_manual"
-              value={cuotaManual}
-              onChange={(e) => setCuotaManual(e.target.value)}
-              inputMode="decimal"
-              placeholder={plan.cuotaMonto ? String(plan.cuotaMonto) : "0"}
-              className={claseInput}
-            />
-          </CampoTexto>
-        </>
-      )}
-
       {modalidad === "mensual" && (
-        <CampoTexto etiqueta="Vence en" ayuda="Después lo vas renovando mes a mes.">
-          <select
-            name="plazo_meses"
-            value={plazoMeses}
-            onChange={(e) => setPlazoMeses(e.target.value)}
-            className={claseInput}
-          >
-            {[1, 2, 3, 4, 5, 6, 9, 12].map((meses) => (
-              <option key={meses} value={meses}>
-                {meses === 1 ? "1 mes" : `${meses} meses`}
-              </option>
-            ))}
-          </select>
-        </CampoTexto>
+        <div className="grid grid-cols-2 gap-3">
+          <CampoTexto etiqueta="Tasa mensual %">
+            <input {...campo("tasa")} inputMode="decimal" placeholder="30" />
+          </CampoTexto>
+          <CampoTexto etiqueta="Vence en" ayuda="Después lo vas renovando.">
+            <select {...campo("plazo_meses", { primer_vencimiento: "" })}>
+              {[1, 2, 3, 4, 5, 6, 9, 12].map((n) => (
+                <option key={n} value={n}>
+                  {n === 1 ? "1 mes" : `${n} meses`}
+                </option>
+              ))}
+            </select>
+          </CampoTexto>
+        </div>
       )}
 
-      {esSemanal && (
+      {modalidad === "semanal" && (
         <>
           <CampoTexto etiqueta="Plazo">
-            <select
-              value={semanas}
-              onChange={(e) => {
-                setSemanas(e.target.value);
-                setCuotaManual("");
-              }}
-              className={claseInput}
-            >
+            <select {...campo("semanas", { cuota_manual: "" })}>
               {SEMANAS_CON_PLAN.map((n) => (
                 <option key={n} value={n}>
                   {n} semanas
@@ -303,41 +257,34 @@ export default function FormularioPrestamo({
             </select>
           </CampoTexto>
 
-          {semanas === "otro" ? (
+          {campos.semanas === "otro" && (
             <>
               <CampoTexto etiqueta="Cantidad de semanas">
-                <input
-                  name="cuotas"
-                  inputMode="numeric"
-                  placeholder="12"
-                  onChange={(e) => setSemanas(e.target.value)}
-                  className={claseInput}
-                />
+                <input {...campo("semanas_otro")} inputMode="numeric" placeholder="14" />
               </CampoTexto>
               <p className="rounded-xl bg-amber-50 dark:bg-amber-900/30 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
-                Tu lista de precios tiene {SEMANAS_CON_PLAN.join(" y ")} semanas. Para
-                otro plazo, escribí vos la cuota: no invento una tasa que nunca pactaste.
+                Tu lista de precios tiene {SEMANAS_EN_LISTA} semanas. Para otro plazo,
+                escribí vos la cuota: no invento una tasa que nunca pactaste.
               </p>
             </>
-          ) : null}
+          )}
 
           <CampoTexto
             etiqueta="Cuota semanal"
             ayuda={
               deLista?.exacto
-                ? "Sale de tu lista de precios."
+                ? "Sale de tu lista de precios. Podés pisarla."
                 : deLista?.entre
                   ? `Calculada en proporción entre los planes de ${plata(deLista.entre[0])} y ${plata(deLista.entre[1])}. Podés pisarla.`
-                  : "Escribila vos o dejala como está."
+                  : deLista
+                    ? "Calculada en proporción a tu lista. Podés pisarla."
+                    : "Escribila vos."
             }
           >
             <input
-              name="cuota_manual"
-              value={cuotaManual}
-              onChange={(e) => setCuotaManual(e.target.value)}
+              {...campo("cuota_manual")}
               inputMode="decimal"
-              placeholder={deLista ? String(deLista.cuota) : "0"}
-              className={claseInput}
+              placeholder={deLista ? deLista.cuota.toLocaleString("es-AR") : "0"}
             />
           </CampoTexto>
         </>
@@ -345,93 +292,226 @@ export default function FormularioPrestamo({
 
       {modalidad === "cuotas" && (
         <>
-          <CampoTexto etiqueta="Cantidad de cuotas">
-            <select
-              name="cuotas"
-              value={cuotas}
-              onChange={(e) => setCuotas(e.target.value)}
-              className={claseInput}
-            >
-              {Array.from({ length: 24 }, (_, i) => i + 1).map((n) => (
-                <option key={n} value={n}>
-                  {n === 1 ? "1 cuota" : `${n} cuotas`}
-                </option>
-              ))}
-            </select>
-          </CampoTexto>
+          <div className="grid grid-cols-2 gap-3">
+            <CampoTexto etiqueta="Cantidad de cuotas">
+              <select {...campo("cuotas")}>
+                {Array.from({ length: 24 }, (_, i) => i + 1).map((n) => (
+                  <option key={n} value={n}>
+                    {n === 1 ? "1 cuota" : `${n} cuotas`}
+                  </option>
+                ))}
+              </select>
+            </CampoTexto>
+            <CampoTexto etiqueta="Tasa del plan %">
+              <input {...campo("tasa")} inputMode="decimal" placeholder="30" />
+            </CampoTexto>
+          </div>
 
           <CampoTexto
             etiqueta="Total a devolver (opcional)"
             ayuda="Si pactaste un número cerrado, ponelo acá y la tasa se calcula sola."
           >
-            <input
-              name="total_manual"
-              value={totalManual}
-              onChange={(e) => setTotalManual(e.target.value)}
-              inputMode="decimal"
-              placeholder={plan.total ? String(plan.total) : "256.110"}
-              className={claseInput}
-            />
+            <input {...campo("total_manual")} inputMode="decimal" placeholder="256.110" />
           </CampoTexto>
         </>
       )}
 
+      {modalidad === "personalizado" && (
+        <>
+          <div className="grid grid-cols-2 gap-3">
+            <CampoTexto etiqueta="Cantidad de cuotas">
+              <input {...campo("cantidad")} inputMode="numeric" placeholder="12" required />
+            </CampoTexto>
+            <CampoTexto etiqueta="Paga cada">
+              <select {...campo("frecuencia")}>
+                <option value="cada-1">Todos los días</option>
+                {FRECUENCIAS.map((opcion) => (
+                  <option key={opcion.valor} value={opcion.valor}>
+                    {opcion.titulo}
+                  </option>
+                ))}
+                <option value="dias">Otros días</option>
+              </select>
+            </CampoTexto>
+          </div>
+
+          {campos.frecuencia === "dias" && (
+            <CampoTexto etiqueta="¿Cada cuántos días?">
+              <input {...campo("cada_dias")} inputMode="numeric" placeholder="10" required />
+            </CampoTexto>
+          )}
+
+          <div>
+            <span className="mb-1 block text-sm font-medium text-slate-700 dark:text-slate-300">
+              Cómo le ponés el precio
+            </span>
+            <input type="hidden" name="precio" value={precio} />
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {PRECIOS.map((opcion) => (
+                <button
+                  key={opcion.valor}
+                  type="button"
+                  onClick={() => poner({ precio: opcion.valor })}
+                  aria-pressed={precio === opcion.valor}
+                  className={`rounded-xl border px-3 py-2 text-sm font-semibold ${
+                    precio === opcion.valor
+                      ? "border-brand-500 bg-brand-50 text-brand-700 ring-2 ring-brand-100 dark:bg-brand-900/40 dark:text-brand-300 dark:ring-brand-900"
+                      : "border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                  }`}
+                >
+                  {opcion.titulo}
+                </button>
+              ))}
+            </div>
+            <span className="mt-1 block text-xs text-slate-600 dark:text-slate-400">
+              {PRECIOS.find(({ valor }) => valor === precio)?.detalle}.
+            </span>
+          </div>
+
+          {precio === "total" ? (
+            <CampoTexto etiqueta="Total que devuelve">
+              <input {...campo("total_manual")} inputMode="decimal" placeholder="260.000" />
+            </CampoTexto>
+          ) : precio === "cuota" ? (
+            <CampoTexto etiqueta="Cuánto paga cada vez">
+              <input {...campo("cuota_manual")} inputMode="decimal" placeholder="25.000" />
+            </CampoTexto>
+          ) : (
+            <div className="grid grid-cols-2 gap-3">
+              <CampoTexto
+                etiqueta={precio === "mes" ? "Tasa por mes %" : "Tasa del plan %"}
+                ayuda={
+                  precio === "mes" && meses != null
+                    ? `Se cobran ${textoMeses(meses)} de interés.`
+                    : undefined
+                }
+              >
+                <input {...campo("tasa")} inputMode="decimal" placeholder="30" />
+              </CampoTexto>
+              <CampoTexto etiqueta="Redondear la cuota">
+                <select {...campo("redondeo")}>
+                  {REDONDEOS.map((n) => (
+                    <option key={n} value={n}>
+                      {n === 1 ? "Sin redondear" : `A ${plata(n)}`}
+                    </option>
+                  ))}
+                </select>
+              </CampoTexto>
+            </div>
+          )}
+        </>
+      )}
+
+      <div className="grid grid-cols-2 gap-3">
+        <CampoTexto etiqueta="Fecha de inicio">
+          <input {...campo("fecha_inicio")} type="date" required />
+        </CampoTexto>
+        <CampoTexto etiqueta={modalidad === "mensual" ? "Vence el" : "Primera cuota"}>
+          <input
+            {...campo("primer_vencimiento")}
+            type="date"
+            value={campos.primer_vencimiento || deSiempre || ""}
+          />
+        </CampoTexto>
+      </div>
+      {campos.primer_vencimiento && deSiempre && campos.primer_vencimiento !== deSiempre && (
+        <p className="!mt-2 text-xs text-slate-600 dark:text-slate-400">
+          Fecha elegida a mano.{" "}
+          <button
+            type="button"
+            onClick={() => poner({ primer_vencimiento: "" })}
+            className="font-medium text-brand-700 underline dark:text-brand-300"
+          >
+            Volver al {formatFecha(deSiempre)}
+          </button>
+        </p>
+      )}
+
       <CampoTexto etiqueta="Observación (opcional)">
-        <input
-          name="observacion"
-          placeholder="Algo para acordarte"
-          className={claseInput}
-        />
+        <input {...campo("observacion")} placeholder="Algo para acordarte" />
       </CampoTexto>
 
-      {capitalNum > 0 && plan.total > 0 && (
-        <div className="rounded-2xl border border-brand-200 dark:border-brand-800 bg-brand-50 dark:bg-brand-900/40 p-4">
-          <p className="text-xs font-semibold uppercase tracking-wide text-brand-700 dark:text-brand-300">
-            Así queda
-          </p>
-          <dl className="mt-2 space-y-1.5 text-sm">
-            <div className="flex justify-between">
-              <dt className="text-slate-600 dark:text-slate-400">Presta</dt>
-              <dd className="tabular font-medium">{plata(capitalNum)}</dd>
-            </div>
-            <div className="flex justify-between">
-              <dt className="text-slate-600 dark:text-slate-400">
-                Interés {modalidad === "mensual" ? "del mes" : "del plan"} (
-                {porcentaje(tasaReal)})
-              </dt>
-              <dd className="tabular font-medium">{plata(plan.interes)}</dd>
-            </div>
-            <div className="flex justify-between border-t border-brand-200 dark:border-brand-800 pt-1.5">
-              <dt className="font-semibold text-slate-800 dark:text-slate-200">A devolver</dt>
-              <dd className="tabular text-base font-bold text-brand-700 dark:text-brand-300">
-                {plata(plan.total)}
-              </dd>
-            </div>
-            {plan.cuotaMonto != null && plan.cuotaMonto > 0 && (
-              <div className="flex justify-between">
-                <dt className="text-slate-600 dark:text-slate-400">Cuota</dt>
-                <dd className="tabular font-medium">
-                  {esSemanal
-                    ? `${cantidad} semanas`
-                    : esPersonalizado
-                      ? textoCuotas(cantidad, frecuencia)
-                      : `${cantidad} cuotas`}{" "}
-                  × {plata(plan.cuotaMonto)}
+      {fila && armado.error === undefined ? (
+        <>
+          <div className="rounded-2xl border border-brand-200 dark:border-brand-800 bg-brand-50 dark:bg-brand-900/40 p-4">
+            <p className="text-xs font-semibold uppercase tracking-wide text-brand-700 dark:text-brand-300">
+              Así queda
+            </p>
+            <dl className="mt-2 space-y-1.5 text-sm">
+              <div className="flex justify-between gap-3">
+                <dt className="text-slate-600 dark:text-slate-400">Presta</dt>
+                <dd className="tabular font-medium">{plata(fila.capital_inicial)}</dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-slate-600 dark:text-slate-400">
+                  Interés {modalidad === "mensual" ? "del mes" : "del plan"} (
+                  {porcentaje(tasaReal)})
+                </dt>
+                <dd className="tabular font-medium">{plata(armado.interes)}</dd>
+              </div>
+              <div className="flex justify-between gap-3 border-t border-brand-200 dark:border-brand-800 pt-1.5">
+                <dt className="font-semibold text-slate-800 dark:text-slate-200">A devolver</dt>
+                <dd className="tabular text-base font-bold text-brand-700 dark:text-brand-300">
+                  {plata(armado.total)}
                 </dd>
               </div>
-            )}
-            <div className="flex justify-between">
-              <dt className="text-slate-600 dark:text-slate-400">
-                {modalidad === "mensual" ? "Vence" : "Primer vencimiento"}
-              </dt>
-              <dd className="font-medium">{formatFecha(vencimiento)}</dd>
-            </div>
-          </dl>
-        </div>
+              {fila.cuotas_total != null && (
+                <div className="flex justify-between gap-3">
+                  <dt className="text-slate-600 dark:text-slate-400">Cuota</dt>
+                  <dd className="tabular text-right font-medium">
+                    {textoCuotas(fila.cuotas_total, frecuenciaDe(fila))} de{" "}
+                    {plata(fila.cuota_monto ?? 0)}
+                    {ultima && ultima.monto !== fila.cuota_monto && (
+                      <span className="block text-xs font-normal text-slate-600 dark:text-slate-400">
+                        la última, de {plata(ultima.monto)}
+                      </span>
+                    )}
+                  </dd>
+                </div>
+              )}
+              {modalidad === "personalizado" && meses != null && (
+                <div className="flex justify-between gap-3">
+                  <dt className="text-slate-600 dark:text-slate-400">Te rinde</dt>
+                  <dd className="tabular font-medium">
+                    {porcentaje(tasaReal / meses)} por mes
+                  </dd>
+                </div>
+              )}
+              <div className="flex justify-between gap-3">
+                <dt className="text-slate-600 dark:text-slate-400">
+                  {modalidad === "mensual" ? "Vence" : "Primera cuota"}
+                </dt>
+                <dd className="font-medium">{formatFecha(fila.fecha_vencimiento)}</dd>
+              </div>
+              {ultima && cronograma.length > 1 && (
+                <div className="flex justify-between gap-3">
+                  <dt className="text-slate-600 dark:text-slate-400">Termina</dt>
+                  <dd className="font-medium">{formatFecha(ultima.fecha)}</dd>
+                </div>
+              )}
+            </dl>
+          </div>
+
+          {cronograma.length > 1 && (
+            <CronogramaPlan
+              cuotas={cronograma}
+              titulo={`Ver las ${cronograma.length} cuotas, una por una`}
+            />
+          )}
+        </>
+      ) : (
+        capital > 0 && (
+          <p className="rounded-xl bg-amber-50 dark:bg-amber-900/30 px-3 py-2 text-sm text-amber-900 dark:text-amber-200">
+            {armado.error}
+          </p>
+        )
       )}
 
       {estado?.error && (
-        <p className="rounded-xl bg-red-50 dark:bg-red-900/30 px-3 py-2 text-sm text-red-700 dark:text-red-400">
+        <p
+          role="alert"
+          className="rounded-xl bg-red-50 dark:bg-red-900/30 px-3 py-2 text-sm text-red-700 dark:text-red-400"
+        >
           {estado.error}
         </p>
       )}

@@ -4,7 +4,6 @@ import type {
   Ajustes,
   Cliente,
   Pago,
-  PagoConDetalle,
   Prestamo,
   PrestamoConCliente,
   Tema,
@@ -63,7 +62,11 @@ export async function traerPrestamo(id: string): Promise<PrestamoConCliente | nu
   if (!data) return null;
 
   const prestamo = data as PrestamoConCliente;
-  prestamo.pagos = [...prestamo.pagos].sort((a, b) => b.fecha.localeCompare(a.fecha));
+  // El `created_at` desempata dos cobros del mismo día: el comprobante se arma con
+  // el primero de esta lista y tiene que ser el último que se cargó.
+  prestamo.pagos = [...prestamo.pagos].sort(
+    (a, b) => b.fecha.localeCompare(a.fecha) || b.created_at.localeCompare(a.created_at)
+  );
   return prestamo;
 }
 
@@ -110,21 +113,6 @@ export async function traerPlantillas(): Promise<PlantillasGuardadas> {
   return guardadas;
 }
 
-/** Todos los cobros, del más nuevo al más viejo, con su cliente. */
-export async function traerPagos(): Promise<PagoConDetalle[]> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
-    .from("pagos")
-    .select(
-      "*, prestamo:prestamos (id, modalidad, cuotas_total, cliente:clientes (id, nombre))"
-    )
-    .order("fecha", { ascending: false })
-    .order("created_at", { ascending: false });
-
-  if (error) throw new Error(`No se pudieron traer los cobros: ${error.message}`);
-  return (data ?? []) as PagoConDetalle[];
-}
-
 /**
  * Cómo quiere ver la app este usuario.
  *
@@ -137,4 +125,4 @@ export async function traerApariencia(): Promise<{ tema: Tema; fuente: string }>
   return { tema: data?.tema ?? "claro", fuente: data?.fuente ?? "sistema" };
 }
 
-export type { Ajustes, Cliente, Pago, PagoConDetalle, Prestamo, PrestamoConCliente };
+export type { Ajustes, Cliente, Pago, Prestamo, PrestamoConCliente };

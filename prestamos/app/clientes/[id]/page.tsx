@@ -3,12 +3,13 @@ import { notFound } from "next/navigation";
 import Encabezado from "@/components/Encabezado";
 import FilaPrestamo from "@/components/FilaPrestamo";
 import BotonesWhatsApp from "@/components/BotonesWhatsApp";
-import BotonConfirmar from "@/components/BotonConfirmar";
 import BorrarCliente from "@/components/BorrarCliente";
+import CuentaCliente from "@/components/CuentaCliente";
+import ListaMovimientos from "@/components/ListaMovimientos";
 import { traerCliente, traerPlantillas, traerPrestamosDeCliente } from "@/lib/datos";
 import { resolver } from "@/lib/agregados";
 import { hoyISO, formatFecha } from "@/lib/fechas";
-import { plata } from "@/lib/format";
+import { cuentaDe, movimientosDe } from "@/lib/historial";
 import { linkWhatsApp, mensajeDe } from "@/lib/whatsapp";
 
 export const dynamic = "force-dynamic";
@@ -29,10 +30,13 @@ export default async function ClientePage({
   const hoy = hoyISO();
   const resueltos = resolver(prestamos, hoy);
   const vigentes = resueltos.filter(({ prestamo }) => prestamo.estado === "vigente");
+  // Los terminados, del más nuevo al más viejo: es un historial.
+  const terminados = resueltos
+    .filter(({ prestamo }) => prestamo.estado !== "vigente")
+    .sort((a, b) => b.prestamo.fecha_inicio.localeCompare(a.prestamo.fecha_inicio));
 
-  const enLaCalle = vigentes.reduce((acc, { datos }) => acc + datos.capital, 0);
-  const aCobrar = vigentes.reduce((acc, { datos }) => acc + datos.aDevolver, 0);
-  const gananciaCobrada = resueltos.reduce((acc, { datos }) => acc + datos.ganancia, 0);
+  const cuenta = cuentaDe(resueltos);
+  const movimientos = movimientosDe(prestamos);
 
   // Con un solo préstamo vigente se puede mandar su estado de cuenta directo.
   const unico = vigentes.length === 1 ? vigentes[0] : null;
@@ -75,20 +79,7 @@ export default async function ClientePage({
           </p>
         )}
 
-        <dl className="mt-4 grid grid-cols-3 gap-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
-          <div>
-            <dt className="text-[11px] uppercase text-slate-600 dark:text-slate-400">En la calle</dt>
-            <dd className="tabular text-sm font-bold">{plata(enLaCalle)}</dd>
-          </div>
-          <div>
-            <dt className="text-[11px] uppercase text-slate-600 dark:text-slate-400">A cobrar</dt>
-            <dd className="tabular text-sm font-bold">{plata(aCobrar)}</dd>
-          </div>
-          <div>
-            <dt className="text-[11px] uppercase text-slate-600 dark:text-slate-400">Te dejó</dt>
-            <dd className="tabular text-sm font-bold">{plata(gananciaCobrada)}</dd>
-          </div>
-        </dl>
+        {resueltos.length > 0 && <CuentaCliente cuenta={cuenta} />}
 
         {mensaje && (
           <section className="mt-5">
@@ -103,32 +94,58 @@ export default async function ClientePage({
 
         <section className="mt-6">
           <div className="mb-2 flex items-center justify-between">
-            <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">Préstamos</h2>
+            <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+              Préstamos vigentes
+            </h2>
             <Link
-              href="/prestamos/nuevo"
+              href={`/prestamos/nuevo?cliente=${cliente.id}`}
               className="text-xs font-medium text-brand-600 dark:text-brand-400"
             >
               + Nuevo préstamo
             </Link>
           </div>
-          {resueltos.length === 0 ? (
+          {vigentes.length === 0 ? (
             <p className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 px-4 py-8 text-center text-sm text-slate-600 dark:text-slate-400">
-              Este cliente todavía no tiene préstamos.
+              {resueltos.length === 0
+                ? "Este cliente todavía no tiene préstamos."
+                : "No tiene nada pendiente."}
             </p>
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-              {resueltos.map((item) => (
-                <FilaPrestamo key={item.prestamo.id} {...item} />
+              {vigentes.map((item) => (
+                <FilaPrestamo key={item.prestamo.id} {...item} conPlan />
               ))}
             </div>
           )}
         </section>
 
+        {terminados.length > 0 && (
+          <section className="mt-6">
+            <h2 className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+              Préstamos terminados
+            </h2>
+            <div className="divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+              {terminados.map((item) => (
+                <FilaPrestamo key={item.prestamo.id} {...item} conPlan />
+              ))}
+            </div>
+          </section>
+        )}
+
+        {movimientos.length > 0 && (
+          <section className="mt-6">
+            <h2 className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+              Historial
+            </h2>
+            <ListaMovimientos movimientos={movimientos} />
+          </section>
+        )}
+
         <BorrarCliente
           id={cliente.id}
           nombre={cliente.nombre}
           prestamos={resueltos.length}
-          cobrado={resueltos.reduce((acc, { datos }) => acc + datos.cobrado, 0)}
+          cobrado={cuenta.cobrado}
         />
       </main>
     </>

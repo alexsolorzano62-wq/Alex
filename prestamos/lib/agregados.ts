@@ -1,10 +1,9 @@
 import { pesos, repartirCobros, resumen, type ResumenPrestamo } from "@/lib/calc";
 import { mesDe } from "@/lib/fechas";
-import { frecuenciaDe, siguienteVencimiento } from "@/lib/periodos";
+import { diaPactado, frecuenciaDe, siguienteVencimiento } from "@/lib/periodos";
 import type {
   Frecuencia,
   Modalidad,
-  PagoConDetalle,
   PrestamoConCliente,
 } from "@/lib/types";
 
@@ -171,7 +170,7 @@ export type CuotaProgramada = {
   interes: number;
   /** N° de cuota sobre el total del plan. Null en el interés mensual. */
   numero: number | null;
-  /** Su fecha ya llegó: es plata que tendría que estar cobrada. */
+  /** Está atrasada. La que vence hoy en un préstamo al día todavía no lo está. */
   vencida: boolean;
 };
 
@@ -211,11 +210,10 @@ export function cronogramaDe(
   const valor = pesos(esPlan ? (prestamo.cuota_monto ?? 0) : datos.interes);
   if (valor <= 0) return [];
 
-  const cantidad = esPlan
-    ? Math.max(0, (prestamo.cuotas_total ?? 0) - datos.cuotasPagadas)
-    : MESES_PROYECTADOS;
+  const cantidad = esPlan ? datos.cuotasRestantes : MESES_PROYECTADOS;
 
   const frecuencia = frecuenciaDe(prestamo);
+  const dia = diaPactado(prestamo);
   let falta = datos.faltaRecuperar;
   let fecha = prestamo.fecha_vencimiento;
   const cuotas: CuotaProgramada[] = [];
@@ -242,10 +240,12 @@ export function cronogramaDe(
       capital,
       interes: pesos(monto - capital),
       numero: esPlan ? datos.cuotasPagadas + i + 1 : null,
-      vencida: fecha <= hoy,
+      // La misma regla que las atrasadas de la ficha: si no, el que vence hoy y
+      // está al día figuraba acá como atraso.
+      vencida: datos.vencido && fecha <= hoy,
     });
 
-    fecha = siguienteVencimiento(fecha, frecuencia);
+    fecha = siguienteVencimiento(fecha, frecuencia, dia);
   }
 
   return cuotas;

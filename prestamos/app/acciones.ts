@@ -3,21 +3,21 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { armarPrestamo } from "@/lib/armado";
 import {
   aplicarPago,
-  calcularPlan,
-  capitalizar,
+  capitalizarYAnotar,
+  deshacerCapitalizacion,
   pesos,
+  quedaCerrado,
   resumen,
   revertirPago,
   tasaImplicita,
 } from "@/lib/calc";
-import { hoyISO, sumarMeses } from "@/lib/fechas";
-import { datosFrecuencia, frecuenciaDe, siguienteVencimiento } from "@/lib/periodos";
-import type { Frecuencia } from "@/lib/types";
+import { esFecha, hoyISO } from "@/lib/fechas";
 import { nombreCoincide, parsearPesos, parsearTasa } from "@/lib/parseo";
-import { vencimientoEsperado } from "@/lib/revision";
-import type { Modalidad, TipoPago } from "@/lib/types";
+import { primerVencimientoPara, vencimientoEsperado } from "@/lib/revision";
+import type { TipoPago } from "@/lib/types";
 
 export type Resultado = { error: string } | undefined;
 
@@ -28,6 +28,20 @@ async function sesion() {
   } = await supabase.auth.getUser();
   if (!user) redirect("/login");
   return { supabase, ownerId: user.id };
+}
+
+/**
+ * La base todavía no tiene lo que agrega la migración 0008.
+ *
+ * La app se publica sola y la migración se corre a mano, así que hay un rato en
+ * el que las dos no coinciden. En ese rato todo lo de siempre tiene que seguir
+ * andando, y lo nuevo tiene que decir qué falta en vez de fallar raro.
+ */
+const FALTA_MIGRACION =
+  "Para esto falta actualizar la base: corré 0008_planes_e_historial.sql en Supabase y probá de nuevo.";
+
+function faltaColumna(error: { code?: string } | null): boolean {
+  return error?.code === "PGRST204" || error?.code === "42703";
 }
 
 function refrescar() {
@@ -126,83 +140,40 @@ export async function crearPrestamo(
   const clienteId = String(datos.get("cliente_id") ?? "");
   if (!clienteId) return { error: "Elegí a qué cliente le prestás." };
 
-  const capital = parsearPesos(String(datos.get("capital")));
-  if (capital == null || capital <= 0) return { error: "Poné el monto prestado." };
-
-  const modalidad = String(datos.get("modalidad") ?? "mensual") as Modalidad;
-  const tasa = parsearTasa(String(datos.get("tasa"))) ?? 0;
-  const fechaInicio = String(datos.get("fecha_inicio") || hoyISO());
-  const plazoMeses = Number(datos.get("plazo_meses") ?? 1) || 1;
-  const cuotas = Number(datos.get("cuotas") ?? 1) || 1;
-  const totalManual = parsearPesos(String(datos.get("total_manual")));
-  const cuotaManual = parsearPesos(String(datos.get("cuota_manual")));
-
-  const frecuencia = (String(datos.get("frecuencia") ?? "mensual") ||
-    "mensual") as Frecuencia;
-
-  const plan = calcularPlan({
-    modalidad,
-    capital,
-    tasa,
-    cuotas,
-    totalManual,
-    cuotaManual,
-    frecuencia,
-    plazoMeses,
+  // El mismo armado que usó la pantalla para mostrar «Así queda».
+  const armado = armarPrestamo((campo) => {
+    const valor = datos.get(campo);
+    return typeof valor === "string" ? valor : null;
   });
-
-  // En un plan personalizado la cantidad de cuotas sale del plazo y de cada
-  // cuánto paga: 3 meses cobrando por semana son 12 cuotas.
-  const cantidadCuotas =
-    modalidad === "personalizado"
-      ? Math.max(1, Math.round(Math.max(1, plazoMeses) * datosFrecuencia(frecuencia).porMes))
-      : cuotas;
-
-  // Todo lo que no sea 'mensual' es un plan cerrado con cuotas.
-  const esPlan = modalidad !== "mensual";
-
-  // El primer vencimiento cae a la semana en los planes semanales, al mes en
-  // los mensuales, y según el plazo elegido en la modalidad de interés mensual.
-  const fechaVencimiento = esPlan
-    ? siguienteVencimiento(
-        fechaInicio,
-        modalidad === "semanal" ? "semanal" : modalidad === "cuotas" ? "mensual" : frecuencia
-      )
-    : sumarMeses(fechaInicio, Math.max(1, plazoMeses));
-
-  // Un plan semanal no tiene tasa escrita: se guarda la que quedó implícita,
-  // para poder mostrarla después.
-  const tasaGuardada =
-    modalidad === "semanal" ? tasaImplicita(capital, plan.total) : tasa;
+  if (armado.error !== undefined) return { error: armado.error };
 
   const { supabase, ownerId } = await sesion();
-  const { data, error } = await supabase
-    .from("prestamos")
-    .insert({
-      owner_id: ownerId,
-      cliente_id: clienteId,
-      modalidad,
-      capital_inicial: pesos(capital),
-      capital_actual: pesos(capital),
-      tasa_mensual: tasaGuardada,
-      fecha_inicio: fechaInicio,
-      fecha_vencimiento: fechaVencimiento,
-      cuotas_total: esPlan ? cantidadCuotas : null,
-      frecuencia: esPlan
-        ? modalidad === "semanal"
-          ? "semanal"
-          : modalidad === "cuotas"
-            ? "mensual"
-            : frecuencia
-        : null,
-      cuota_monto: plan.cuotaMonto,
-      total_a_devolver: esPlan ? plan.total : null,
-      observacion: String(datos.get("observacion") ?? "").trim() || null,
-    })
-    .select("id")
-    .single();
+  const { primer_vencimiento, ...fila } = armado.fila;
+  const base = {
+    owner_id: ownerId,
+    cliente_id: clienteId,
+    ...fila,
+    observacion: String(datos.get("observacion") ?? "").trim() || null,
+  };
+  const insertar = (valores: Record<string, unknown>) =>
+    supabase.from("prestamos").insert(valores).select("id").single();
 
-  if (error) return { error: `No se pudo guardar: ${error.message}` };
+  let { data, error } = await insertar(
+    primer_vencimiento ? { ...base, primer_vencimiento } : base
+  );
+
+  if (faltaColumna(error)) {
+    // Un plazo de varios meses ya se podía cargar antes de la 0008: se guarda
+    // igual, sin la anotación. Una fecha elegida a mano, en cambio, sin anotarla
+    // quedaría marcada como un error en la revisión de vencimientos.
+    if (armado.fechaPactada) return { error: FALTA_MIGRACION };
+    ({ data, error } = await insertar(base));
+  }
+
+  if (error?.code === "23514" && fila.frecuencia?.startsWith("cada-")) {
+    return { error: FALTA_MIGRACION };
+  }
+  if (error || !data) return { error: `No se pudo guardar: ${error?.message ?? ""}` };
 
   refrescar();
   redirect(`/prestamos/${data.id}?nuevo=1`);
@@ -228,7 +199,7 @@ export async function editarPrestamo(
 
   const { data: previo } = await supabase
     .from("prestamos")
-    .select("*")
+    .select("*, pagos (*)")
     .eq("id", id)
     .maybeSingle();
   if (!previo) return { error: "No se encontró el préstamo." };
@@ -242,29 +213,65 @@ export async function editarPrestamo(
     return { error: "Poné la cantidad de cuotas y cuánto es cada una." };
   }
 
+  // Con un total pactado que no divide justo (130.000 en 3), cuota por cantidad
+  // da un peso de menos. Si no se tocó el plan, el total tampoco se toca: antes,
+  // corregir una observación le cambiaba la deuda.
+  const mismoPlan =
+    cuotas === previo.cuotas_total && pesos(cuotaMonto ?? 0) === pesos(previo.cuota_monto ?? 0);
+  const total = !esPlan
+    ? null
+    : mismoPlan && previo.total_a_devolver
+      ? pesos(previo.total_a_devolver)
+      : pesos(pesos(cuotaMonto ?? 0) * (cuotas ?? 1));
+  const cambioLaPlata = !mismoPlan || pesos(capital) !== pesos(previo.capital_inicial);
+  if (cambioLaPlata && total != null && total < pesos(capital)) {
+    return { error: "Con esas cuotas te devuelve menos de lo que prestaste. Revisá los números." };
+  }
+
+  const inicio = String(datos.get("fecha_inicio") || previo.fecha_inicio);
+  const vencimiento = String(datos.get("fecha_vencimiento") || previo.fecha_vencimiento);
+  if (!esFecha(inicio) || !esFecha(vencimiento)) return { error: "Revisá las fechas." };
+
   // El capital que sigue debiendo se mueve lo mismo que el prestado, así no se
   // pierden las entregas a cuenta que ya estaban registradas.
   const diferencia = pesos(capital) - pesos(previo.capital_inicial);
-  const capitalActual = Math.max(0, pesos(previo.capital_actual + diferencia));
+  const vigente = previo.estado === "vigente";
+  const capitalActual = vigente
+    ? Math.max(0, pesos(previo.capital_actual + diferencia))
+    : previo.capital_actual;
 
-  const { error } = await supabase
-    .from("prestamos")
-    .update({
-      capital_inicial: pesos(capital),
-      capital_actual: capitalActual,
-      tasa_mensual: esPlan
-        ? tasaImplicita(capital, pesos((cuotaMonto ?? 0) * (cuotas ?? 1)))
-        : tasa,
-      fecha_inicio: String(datos.get("fecha_inicio") || previo.fecha_inicio),
-      fecha_vencimiento: String(
-        datos.get("fecha_vencimiento") || previo.fecha_vencimiento
-      ),
-      cuotas_total: esPlan ? cuotas : null,
-      cuota_monto: esPlan ? pesos(cuotaMonto ?? 0) : null,
-      total_a_devolver: esPlan ? pesos((cuotaMonto ?? 0) * (cuotas ?? 1)) : null,
-      observacion: String(datos.get("observacion") ?? "").trim() || null,
-    })
-    .eq("id", id);
+  // Si con el plan corregido lo que ya pagó alcanza, está terminado: dejarlo
+  // abierto lo mostraría vencido debiendo cero.
+  const terminado =
+    vigente &&
+    quedaCerrado({ modalidad: previo.modalidad, total_a_devolver: total }, previo.pagos ?? []);
+
+  const cambios = {
+    capital_inicial: pesos(capital),
+    capital_actual: terminado ? 0 : capitalActual,
+    ...(terminado ? { estado: "pagado" as const } : {}),
+    tasa_mensual: total != null ? Math.min(999.999, tasaImplicita(capital, total)) : tasa,
+    fecha_inicio: inicio,
+    fecha_vencimiento: vencimiento,
+    cuotas_total: esPlan ? cuotas : null,
+    cuota_monto: esPlan ? pesos(cuotaMonto ?? 0) : null,
+    total_a_devolver: total,
+    observacion: String(datos.get("observacion") ?? "").trim() || null,
+  };
+  const guardar = (valores: Record<string, unknown>) =>
+    supabase.from("prestamos").update(valores).eq("id", id);
+
+  // Mover el vencimiento a mano es una decisión: el calendario se acomoda a esa
+  // fecha, y la revisión de Ajustes no la vuelve a marcar como corrida.
+  let { error } = await guardar(
+    vencimiento !== previo.fecha_vencimiento
+      ? {
+          ...cambios,
+          primer_vencimiento: primerVencimientoPara({ ...previo, ...cambios }, vencimiento),
+        }
+      : cambios
+  );
+  if (faltaColumna(error)) ({ error } = await guardar(cambios));
 
   if (error) return { error: `No se pudo guardar: ${error.message}` };
 
@@ -294,9 +301,32 @@ export async function capitalizarPrestamo(datos: FormData) {
     .select("*")
     .eq("id", id)
     .maybeSingle();
+  if (!prestamo || prestamo.estado !== "vigente") return;
+
+  const { capitalizaciones, ...cambios } = capitalizarYAnotar(prestamo, hoyISO());
+  const guardar = (valores: Record<string, unknown>) =>
+    supabase.from("prestamos").update(valores).eq("id", id);
+
+  const { error } = await guardar({ ...cambios, capitalizaciones });
+  // Sin la migración 0008 se suma igual, como siempre; lo que falta es la anotación.
+  if (faltaColumna(error)) await guardar(cambios);
+  refrescar();
+}
+
+/** Deshace el último «no pagó este mes», si se tocó por error. */
+export async function deshacerCapitalizar(datos: FormData) {
+  const id = String(datos.get("id") ?? "");
+  const { supabase } = await sesion();
+
+  const { data: prestamo } = await supabase
+    .from("prestamos")
+    .select("*")
+    .eq("id", id)
+    .maybeSingle();
   if (!prestamo) return;
 
-  await supabase.from("prestamos").update(capitalizar(prestamo)).eq("id", id);
+  const cambios = deshacerCapitalizacion(prestamo);
+  if (cambios) await supabase.from("prestamos").update(cambios).eq("id", id);
   refrescar();
 }
 
@@ -309,6 +339,7 @@ export async function registrarPago(
   const prestamoId = String(datos.get("prestamo_id") ?? "");
   const tipo = String(datos.get("tipo") ?? "") as TipoPago;
   const fecha = String(datos.get("fecha") || hoyISO());
+  if (!esFecha(fecha)) return { error: "Revisá la fecha del pago." };
   const nota = String(datos.get("nota") ?? "").trim() || null;
 
   const { supabase, ownerId } = await sesion();
@@ -327,12 +358,15 @@ export async function registrarPago(
   const montoSugerido: Record<TipoPago, number> = {
     interes: datosPrestamo.interes,
     capital: 0,
-    cuota: datosPrestamo.cuotaMonto ?? 0,
+    cuota: datosPrestamo.proximoCobro,
     total: datosPrestamo.aDevolver,
   };
   const monto = parsearPesos(String(datos.get("monto"))) ?? montoSugerido[tipo];
 
-  if (!monto || monto <= 0) return { error: "Poné cuánto te pagó." };
+  if (!monto || pesos(monto) <= 0) return { error: "Poné cuánto te pagó." };
+  if (prestamo.estado !== "vigente") {
+    return { error: "Este préstamo ya está cerrado: no se le puede cargar otro cobro." };
+  }
 
   const { error } = await supabase.from("pagos").insert({
     owner_id: ownerId,
@@ -351,7 +385,16 @@ export async function registrarPago(
   );
 
   if (Object.keys(cambios).length > 0) {
-    await supabase.from("prestamos").update(cambios).eq("id", prestamoId);
+    const { error: fallo } = await supabase
+      .from("prestamos")
+      .update(cambios)
+      .eq("id", prestamoId);
+    if (fallo) {
+      refrescar();
+      return {
+        error: `El cobro se guardó, pero el préstamo no se actualizó (${fallo.message}). Borrá el cobro y cargalo de nuevo.`,
+      };
+    }
   }
 
   refrescar();
@@ -452,12 +495,10 @@ export async function corregirVencimiento(datos: FormData) {
     .select("*, cliente:clientes (id, nombre, telefono), pagos (*)")
     .eq("id", id)
     .maybeSingle();
-  if (!prestamo) return;
+  const esperado = prestamo ? vencimientoEsperado(prestamo) : null;
+  if (!esperado) return;
 
-  await supabase
-    .from("prestamos")
-    .update({ fecha_vencimiento: vencimientoEsperado(prestamo) })
-    .eq("id", id);
+  await supabase.from("prestamos").update({ fecha_vencimiento: esperado }).eq("id", id);
 
   refrescar();
 }

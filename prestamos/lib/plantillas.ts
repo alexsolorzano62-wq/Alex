@@ -212,8 +212,10 @@ export function variablesDePrestamo(
   const esMensual = prestamo.modalidad === "mensual";
   const tasa = tasaMostrada(prestamo);
 
-  const restantes =
-    datos.cuotasTotal != null ? datos.cuotasTotal - datos.cuotasPagadas : null;
+  // Con el préstamo saldado no hay cuotas pendientes ni próximo vencimiento: esas
+  // etiquetas van vacías y su renglón desaparece, en vez de mandarle al cliente
+  // una fecha que ya pasó.
+  const cerrado = prestamo.estado !== "vigente";
 
   // Cómo paga, sin decir la tasa ni el total: eso es información tuya.
   const formaPago = esMensual
@@ -224,19 +226,25 @@ export function variablesDePrestamo(
     cliente: nombreCliente,
     forma_pago: formaPago,
     saldo: plata(datos.aDevolver),
-    cuotas_restantes: restantes != null ? String(Math.max(0, restantes)) : "",
+    cuotas_restantes: esMensual || cerrado ? "" : String(datos.cuotasRestantes),
     cuotas_atrasadas: datos.cuotasAtrasadas > 0 ? String(datos.cuotasAtrasadas) : "",
     monto_atrasado: datos.cuotasAtrasadas > 0 ? plata(datos.montoAtrasado) : "",
     pago: pago ? plata(pago.monto) : "",
     total: plata(datos.aDevolver),
-    vence: formatFecha(prestamo.fecha_vencimiento),
-    dias: textoVencimiento(datos.diasParaVencer),
+    vence: cerrado ? "" : formatFecha(prestamo.fecha_vencimiento),
+    dias: cerrado ? "" : textoVencimiento(datos.diasParaVencer),
     prestado: plata(prestamo.capital_inicial),
     capital: plata(datos.capital),
     interes: plata(datos.interes),
     tasa: porcentaje(tasa),
     plan: descripcionPlan(prestamo, datos),
-    cuota: datos.cuotaMonto ? plata(datos.cuotaMonto) : "",
+    // Si queda una sola, es por lo que falta y no por el valor de las demás.
+    cuota:
+      datos.cuotasRestantes === 1
+        ? plata(datos.proximoCobro)
+        : datos.cuotaMonto
+          ? plata(datos.cuotaMonto)
+          : "",
     cuotas: datos.cuotasTotal ? String(datos.cuotasTotal) : "",
     // En un préstamo con interés mensual no hay cuotas que contar.
     cuotas_pagadas: esMensual ? "" : String(datos.cuotasPagadas),

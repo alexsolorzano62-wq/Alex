@@ -24,17 +24,24 @@ todo y, si querés, les mandás el estado de cuenta por WhatsApp.
 - **Respaldo**: una copia de la base se guarda sola todas las noches en la rama
   `respaldos` del repositorio, y desde *Ajustes* podés bajarte los datos en CSV.
 - **Avisos** de lo vencido y lo que vence en los próximos 7 días.
-- **Clientes** con teléfono y notas, y el historial de todo lo que le prestaste.
-- **Préstamos** en tres modalidades:
+- **Clientes** con teléfono y notas, y la **cuenta completa de cada uno**: cuánto le
+  prestaste en total, cuánto te pagó, cuánto le ganaste a esa plata, cuánto falta
+  recuperar y cuánto te deja si paga todo. Cuenta también los préstamos terminados.
+- **Historial**: en *Préstamos → Historial*, todo lo que salió y lo que entró, mes por
+  mes, filtrable por cliente. También queda anotado cada mes que no pagó y se sumó a
+  la deuda, y se puede deshacer.
+- **Préstamos** en cuatro modalidades:
   - *Interés mensual*: paga el interés y renueva mes a mes (lo de siempre).
   - *Plan semanal*: cuotas semanales según tu lista de precios (`lib/planes.ts`),
     en 8, 10, 12, 16 o 20 semanas. Si el monto no está en la lista, la cuota se
     calcula en proporción entre los dos escalones vecinos y podés pisarla a mano.
   - *Cuotas mensuales*: plan cerrado en N cuotas fijas. Podés pactar el total a
     mano y la tasa se calcula sola.
-  - *Plan personalizado*: ponés el capital, la tasa por mes y cada cuánto paga
-    (semanal, quincenal o mensual). El interés es simple sobre el plazo y la app
-    arma las cuotas: 3 meses cobrando por semana son 12 cuotas.
+  - *Plan personalizado*: elegís cuántas cuotas, cada cuánto paga (todos los días,
+    semanal, quincenal, mensual o cada los días que quieras), qué día vence la
+    primera y a cuánto se redondea la cuota. El precio lo ponés como te quede cómodo:
+    % por mes, % del plan entero, total cerrado o cuota fija. Antes de guardar ves
+    el cronograma completo, con la fecha y el monto de cada cuota.
 - **Simulador**: ponés un monto y ves cuánto paga en cada plan, sin guardar nada.
   Si cierran, lo convertís en préstamo de un toque, o le mandás las opciones por
   WhatsApp.
@@ -95,6 +102,9 @@ contenido completo de cada archivo de `supabase/migrations/`:
 5. `0005_plantillas_por_modalidad.sql` — un texto propio por modalidad.
 6. `0006_plan_personalizado.sql` — la modalidad personalizada y su frecuencia.
 7. `0007_apariencia.sql` — el tema y la tipografía elegidos.
+8. `0008_planes_e_historial.sql` — planes cada cualquier cantidad de días, primer
+   vencimiento a elección y el registro de los meses sin pagar. Sin ella la app sigue
+   andando, pero esas opciones avisan que falta correrla.
 
 Si agregás más migraciones a futuro, corrélas siempre en orden numérico.
 
@@ -151,9 +161,17 @@ Cuando publicás un cambio en Vercel, la app se actualiza sola.
   Pasa a deber 260.000 y el mes siguiente el 30% se calcula sobre 260.000
   (o sea 78.000). Interés compuesto.
 - **En cuotas**: el total queda fijo desde el día uno y cada cuota lo va bajando.
-- **Plan personalizado**: interés simple sobre el plazo (`capital × tasa × meses`),
-  repartido en cuotas según cada cuánto cobre. La cuota se redondea al cien y el
-  total sale de ella, así el número que le decís al cliente es exacto.
+- **Plan personalizado**: con % por mes, el interés es simple sobre lo que dura el
+  plan (`capital × tasa × meses`); con % del plan, se cobra una sola vez. La cuota se
+  redondea a lo que elijas y el total sale de ella, así el número que le decís al
+  cliente es exacto. Con total cerrado manda el total: si no divide justo, la última
+  cuota lleva la diferencia.
+- **Qué es ganancia**: lo que entra tapa primero lo que prestaste, y recién lo que
+  sobra es ganancia. Por eso siempre cierra: prestado = recuperado + lo que falta
+  recuperar + lo que no volvió, y cobrado = recuperado + ganancia.
+- **Cuándo se termina un plan**: cuando entró todo el total pactado, o cuando lo
+  cerrás con *Saldó todo*. Si en la última cuota paga menos, queda abierto por la
+  diferencia.
 - **Planes semanales**: la cuota sale de la lista de precios de `lib/planes.ts`.
   Los plazos de 8, 10 y 12 semanas van a 11,5% semanal parejo; los de 16 y 20 son
   montos pactados, con descuento por volumen para los préstamos grandes.
@@ -196,6 +214,9 @@ prestamos/
 ├─ components/       Piezas de interfaz
 ├─ lib/
 │  ├─ calc.ts        Toda la matemática de los préstamos
+│  ├─ armado.ts      Del formulario al préstamo (lo usan la vista previa y el servidor)
+│  ├─ historial.ts   La línea de tiempo y la cuenta de cada cliente
+│  ├─ revision.ts    Comprueba que cada vencimiento cierre con los cobros
 │  ├─ fechas.ts      Fechas sin líos de zona horaria
 │  ├─ whatsapp.ts    Armado de los mensajes y del link
 │  ├─ plantillas.ts  Plantillas editables y sus etiquetas
@@ -210,4 +231,3 @@ prestamos/
 - Recordatorio automático el día que vence un préstamo.
 - Registrar el interés punitorio por día de atraso.
 - Exportar a Excel o PDF para tener respaldo.
-- Historial de cuánto ganaste mes a mes.

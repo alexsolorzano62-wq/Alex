@@ -20,3 +20,9 @@ body {
 .tabular {
   font-variant-numeric: tabular-nums;
 }
+
+/* Lo que dibuja el navegador (el calendario de las fechas, las barras de
+   desplazamiento) también tiene que ir en oscuro, o no se ve. */
+.dark {
+  color-scheme: dark;
+}

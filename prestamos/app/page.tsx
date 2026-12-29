@@ -44,7 +44,7 @@ export default async function DashboardPage() {
 
       return {
         ...item,
-        aCobrar: esPlan ? (datos.cuotaMonto ?? 0) : datos.interes,
+        aCobrar: datos.proximoCobro,
         tipo: esPlan ? ("cuota" as const) : ("interes" as const),
         linkWhatsApp: linkWhatsApp(prestamo.cliente?.telefono ?? null, mensaje),
       };

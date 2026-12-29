@@ -5,7 +5,8 @@ import { frecuenciaDe, textoCuotas } from "@/lib/periodos";
 
 /** "$200.000", como en la planilla: sin centavos. */
 export function plata(monto: number): string {
-  return `$${Math.round(monto).toLocaleString("es-AR")}`;
+  const valor = Math.round(monto);
+  return `${valor < 0 ? "−" : ""}$${Math.abs(valor).toLocaleString("es-AR")}`;
 }
 
 /** "30%" o "28,06%" — sin decimales cuando es un numero redondo. */

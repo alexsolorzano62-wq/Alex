@@ -6,21 +6,22 @@ import AvancePrestamo from "@/components/AvancePrestamo";
 import FormularioPago from "@/components/FormularioPago";
 import BotonesWhatsApp from "@/components/BotonesWhatsApp";
 import BotonConfirmar from "@/components/BotonConfirmar";
-import { borrarPago, borrarPrestamo, capitalizarPrestamo } from "@/app/acciones";
+import CronogramaPlan from "@/components/CronogramaPlan";
+import {
+  borrarPago,
+  borrarPrestamo,
+  capitalizarPrestamo,
+  deshacerCapitalizar,
+} from "@/app/acciones";
+import { cronogramaDe } from "@/lib/agregados";
 import { traerPlantillas, traerPrestamo } from "@/lib/datos";
-import { numerarCuotas, resumen } from "@/lib/calc";
+import { capitalizadoSinAnotar, resumen } from "@/lib/calc";
 import { formatFecha, hoyISO } from "@/lib/fechas";
-import { descripcionPlan, plata, tasaMostrada, textoVencimiento } from "@/lib/format";
+import { descripcionPlan, plata, textoVencimiento } from "@/lib/format";
+import { fechaDeCierre, movimientosDe } from "@/lib/historial";
 import { linkWhatsApp, mensajeDe } from "@/lib/whatsapp";
 
 export const dynamic = "force-dynamic";
-
-const NOMBRE_TIPO: Record<string, string> = {
-  interes: "Interés del mes",
-  capital: "Entrega a cuenta",
-  cuota: "Cuota",
-  total: "Saldó todo",
-};
 
 export default async function PrestamoPage({
   params,
@@ -54,9 +55,25 @@ export default async function PrestamoPage({
     { plantillas }
   );
 
-  // El historial viene del más nuevo al más viejo, así que el último cobro
-  // es el primero de la lista.
-  const numeros = numerarCuotas(prestamo.pagos);
+  const esMensual = prestamo.modalidad === "mensual";
+  const vigente = prestamo.estado === "vigente";
+  const cierre = fechaDeCierre(prestamo);
+  const pendientes = esMensual ? [] : cronogramaDe({ prestamo, datos }, hoy);
+
+  // Lo que se le sumó a la deuda por meses sin pagar, y lo que ya entregó.
+  const sumado =
+    (prestamo.capitalizaciones ?? []).reduce((acc, { interes }) => acc + interes, 0) +
+    capitalizadoSinAnotar(prestamo, prestamo.pagos);
+  const entregado = prestamo.pagos
+    .filter((pago) => pago.tipo === "capital")
+    .reduce((acc, pago) => acc + pago.monto, 0);
+
+  const movimientos = movimientosDe([prestamo]);
+  // Solo se puede deshacer el último mes sin pagar: ver `deshacerCapitalizacion`.
+  const ultimaSuma = movimientos.find((m) => m.tipo === "capitalizacion")?.id;
+
+  // Los cobros vienen del más nuevo al más viejo, así que el último es el
+  // primero de la lista.
   const ultimoPago = prestamo.pagos[0] ?? null;
   const comprobante = ultimoPago
     ? mensajeDe("comprobante", prestamo, datos, nombre, hoy, {
@@ -106,51 +123,83 @@ export default async function PrestamoPage({
           </p>
         )}
 
-        <AvancePrestamo datos={datos} cuotasTotal={prestamo.cuotas_total} />
+        {vigente && <AvancePrestamo datos={datos} cuotasTotal={prestamo.cuotas_total} />}
 
         <section className="mt-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <dl className="space-y-2 text-sm">
-            <div className="flex justify-between">
-              <dt className="text-slate-600 dark:text-slate-400">Prestado</dt>
-              <dd className="tabular font-medium">{plata(prestamo.capital_inicial)}</dd>
-            </div>
-            {prestamo.capital_actual !== prestamo.capital_inicial && (
-              <div className="flex justify-between">
-                <dt className="text-slate-600 dark:text-slate-400">Capital hoy</dt>
-                <dd className="tabular font-medium">{plata(datos.capital)}</dd>
-              </div>
+            <Renglon etiqueta="Prestaste" valor={plata(prestamo.capital_inicial)} />
+
+            {!vigente ? (
+              <>
+                <Renglon etiqueta="Te pagó" valor={plata(datos.cobrado)} />
+                <div className="flex justify-between border-t border-slate-200 dark:border-slate-800 pt-2">
+                  <dt className="font-semibold text-slate-800 dark:text-slate-200">
+                    {datos.faltaRecuperar > 0 ? "No recuperaste" : "Ganaste"}
+                  </dt>
+                  <dd
+                    className={`tabular text-lg font-bold ${
+                      datos.faltaRecuperar > 0
+                        ? "text-red-600 dark:text-red-400"
+                        : "text-emerald-700 dark:text-emerald-400"
+                    }`}
+                  >
+                    {plata(datos.faltaRecuperar > 0 ? datos.faltaRecuperar : datos.ganancia)}
+                  </dd>
+                </div>
+              </>
+            ) : (
+              <>
+                {esMensual ? (
+                  <>
+                    {sumado > 0 && (
+                      <Renglon
+                        etiqueta="Interés sumado por meses sin pagar"
+                        valor={`+${plata(sumado)}`}
+                      />
+                    )}
+                    {entregado > 0 && (
+                      <Renglon etiqueta="Entregó a cuenta" valor={`−${plata(entregado)}`} />
+                    )}
+                    {(sumado > 0 || entregado > 0) && (
+                      <Renglon etiqueta="Capital hoy" valor={plata(datos.capital)} />
+                    )}
+                    <Renglon etiqueta="Interés del mes" valor={plata(datos.interes)} />
+                  </>
+                ) : (
+                  <>
+                    <Renglon etiqueta="Interés del plan" valor={plata(datos.interes)} />
+                    {datos.cobrado > 0 && (
+                      <Renglon etiqueta="Ya te pagó" valor={`−${plata(datos.cobrado)}`} />
+                    )}
+                  </>
+                )}
+                <div className="flex justify-between border-t border-slate-200 dark:border-slate-800 pt-2">
+                  <dt className="font-semibold text-slate-800 dark:text-slate-200">
+                    A devolver
+                  </dt>
+                  <dd className="tabular text-lg font-bold text-brand-700 dark:text-brand-300">
+                    {plata(datos.aDevolver)}
+                  </dd>
+                </div>
+              </>
             )}
-            <div className="flex justify-between">
-              <dt className="text-slate-600 dark:text-slate-400">
-                {prestamo.modalidad === "mensual" ? "Interés del mes" : "Interés del plan"}
-              </dt>
-              <dd className="tabular font-medium">{plata(datos.interes)}</dd>
-            </div>
-            <div className="flex justify-between border-t border-slate-200 dark:border-slate-800 pt-2">
-              <dt className="font-semibold text-slate-800 dark:text-slate-200">
-                {prestamo.estado === "vigente" ? "A devolver" : "Saldo"}
-              </dt>
-              <dd className="tabular text-lg font-bold text-brand-700 dark:text-brand-300">
-                {plata(datos.aDevolver)}
-              </dd>
-            </div>
-            <div className="flex justify-between">
-              <dt className="text-slate-600 dark:text-slate-400">Inicio</dt>
-              <dd>{formatFecha(prestamo.fecha_inicio)}</dd>
-            </div>
-            <div className="flex justify-between">
-              <dt className="text-slate-600 dark:text-slate-400">Vence</dt>
-              <dd
-                className={datos.vencido ? "font-semibold text-red-600 dark:text-red-400" : undefined}
-              >
-                {formatFecha(prestamo.fecha_vencimiento)}
-                {prestamo.estado === "vigente" && (
+
+            <Renglon etiqueta="Inicio" valor={formatFecha(prestamo.fecha_inicio)} />
+            {vigente ? (
+              <div className="flex justify-between">
+                <dt className="text-slate-600 dark:text-slate-400">Vence</dt>
+                <dd
+                  className={datos.vencido ? "font-semibold text-red-600 dark:text-red-400" : undefined}
+                >
+                  {formatFecha(prestamo.fecha_vencimiento)}
                   <span className="ml-1 text-xs text-slate-600 dark:text-slate-400">
                     ({textoVencimiento(datos.diasParaVencer)})
                   </span>
-                )}
-              </dd>
-            </div>
+                </dd>
+              </div>
+            ) : (
+              cierre && <Renglon etiqueta="Terminó" valor={formatFecha(cierre)} />
+            )}
             {prestamo.observacion && (
               <div className="border-t border-slate-200 dark:border-slate-800 pt-2 text-slate-600 dark:text-slate-400">
                 {prestamo.observacion}
@@ -158,6 +207,19 @@ export default async function PrestamoPage({
             )}
           </dl>
         </section>
+
+        {pendientes.length > 0 && (
+          <div className="mt-4">
+            <CronogramaPlan
+              cuotas={pendientes}
+              titulo={
+                pendientes.length === 1
+                  ? "La cuota que le falta"
+                  : `Las ${pendientes.length} cuotas que le faltan`
+              }
+            />
+          </div>
+        )}
 
         <section className="mt-5">
           <h2 className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">
@@ -181,12 +243,12 @@ export default async function PrestamoPage({
           )}
         </section>
 
-        {prestamo.estado === "vigente" && (
+        {vigente && (
           <section className="mt-6">
             <h2 className="mb-2 text-sm font-bold text-slate-900 dark:text-slate-100">Registrar un cobro</h2>
             <FormularioPago prestamo={prestamo} datos={datos} />
 
-            {prestamo.modalidad === "mensual" && (
+            {esMensual && (
               <form action={capitalizarPrestamo} className="mt-3">
                 <input type="hidden" name="id" value={prestamo.id} />
                 <BotonConfirmar
@@ -228,43 +290,64 @@ export default async function PrestamoPage({
               </span>
             )}
           </h2>
-          {prestamo.pagos.length === 0 ? (
-            <p className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 px-4 py-6 text-center text-sm text-slate-600 dark:text-slate-400">
-              Todavía no registraste cobros.
-            </p>
-          ) : (
-            <ul className="divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-              {prestamo.pagos.map((pago) => (
-                <li key={pago.id} className="flex items-center justify-between gap-3 px-4 py-3">
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-                      {numeros.has(pago.id)
-                        ? `Cuota ${numeros.get(pago.id)}${prestamo.cuotas_total ? ` de ${prestamo.cuotas_total}` : ""}`
-                        : (NOMBRE_TIPO[pago.tipo] ?? pago.tipo)}
-                    </p>
-                    <p className="text-xs text-slate-600 dark:text-slate-400">
-                      {formatFecha(pago.fecha)}
-                      {pago.nota ? ` · ${pago.nota}` : ""}
-                    </p>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <span className="tabular text-sm font-bold text-emerald-700 dark:text-emerald-400">
-                      {plata(pago.monto)}
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+            {movimientos.map((movimiento) => (
+              <li
+                key={movimiento.id}
+                className="flex items-center justify-between gap-3 px-4 py-3"
+              >
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                    {movimiento.titulo}
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    {formatFecha(movimiento.fecha)}
+                    {movimiento.entro > 0 && movimiento.nota ? ` · ${movimiento.nota}` : ""}
+                    {movimiento.ganancia > 0 && ` · ganaste ${plata(movimiento.ganancia)}`}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  {movimiento.entro > 0 ? (
+                    <>
+                      <span className="tabular text-sm font-bold text-emerald-700 dark:text-emerald-400">
+                        {plata(movimiento.entro)}
+                      </span>
+                      <form action={borrarPago}>
+                        <input type="hidden" name="id" value={movimiento.id} />
+                        <BotonConfirmar
+                          pregunta={`¿Borrar «${movimiento.titulo}» de ${plata(movimiento.entro)} del ${formatFecha(movimiento.fecha)}? El préstamo vuelve a como estaba antes.`}
+                          className={claseBotonChico}
+                        >
+                          Borrar
+                        </BotonConfirmar>
+                      </form>
+                    </>
+                  ) : movimiento.sumado > 0 ? (
+                    <>
+                      <span className="tabular text-sm font-bold text-amber-800 dark:text-amber-300">
+                        +{plata(movimiento.sumado)}
+                      </span>
+                      {vigente && movimiento.id === ultimaSuma && (
+                        <form action={deshacerCapitalizar}>
+                          <input type="hidden" name="id" value={prestamo.id} />
+                          <BotonConfirmar
+                            pregunta={`¿Deshacer? Se le sacan ${plata(movimiento.sumado)} de la deuda y el vencimiento vuelve un mes atrás.`}
+                            className={claseBotonChico}
+                          >
+                            Deshacer
+                          </BotonConfirmar>
+                        </form>
+                      )}
+                    </>
+                  ) : (
+                    <span className="tabular text-sm font-bold text-slate-900 dark:text-slate-100">
+                      −{plata(movimiento.salio)}
                     </span>
-                    <form action={borrarPago}>
-                      <input type="hidden" name="id" value={pago.id} />
-                      <BotonConfirmar
-                        pregunta={`¿Borrar ${numeros.has(pago.id) ? `la cuota ${numeros.get(pago.id)}` : "este cobro"} de ${plata(pago.monto)} del ${formatFecha(pago.fecha)}? El préstamo vuelve a como estaba antes.`}
-                        className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 active:bg-slate-100 dark:active:bg-slate-800"
-                      >
-                        Borrar
-                      </BotonConfirmar>
-                    </form>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
         </section>
 
         <details className="mt-8 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
@@ -299,5 +382,17 @@ export default async function PrestamoPage({
         </details>
       </main>
     </>
+  );
+}
+
+const claseBotonChico =
+  "rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 active:bg-slate-100 dark:active:bg-slate-800";
+
+function Renglon({ etiqueta, valor }: { etiqueta: string; valor: string }) {
+  return (
+    <div className="flex justify-between gap-3">
+      <dt className="text-slate-600 dark:text-slate-400">{etiqueta}</dt>
+      <dd className="tabular font-medium">{valor}</dd>
+    </div>
   );
 }

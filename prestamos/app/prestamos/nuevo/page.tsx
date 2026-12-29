@@ -7,12 +7,17 @@ import type { Modalidad } from "@/lib/types";
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Nuevo préstamo" };
 
-const MODALIDADES: Modalidad[] = ["mensual", "cuotas", "semanal"];
+const MODALIDADES: Modalidad[] = ["mensual", "cuotas", "semanal", "personalizado"];
 
 export default async function NuevoPrestamoPage({
   searchParams,
 }: {
-  searchParams: Promise<{ capital?: string; modalidad?: string; semanas?: string }>;
+  searchParams: Promise<{
+    cliente?: string;
+    capital?: string;
+    modalidad?: string;
+    semanas?: string;
+  }>;
 }) {
   const [clientes, parametros] = await Promise.all([traerClientes(), searchParams]);
 
@@ -32,6 +37,7 @@ export default async function NuevoPrestamoPage({
         <FormularioPrestamo
           clientes={clientes}
           inicial={{
+            cliente: parametros.cliente,
             capital: parametros.capital,
             modalidad,
             semanas: parametros.semanas,

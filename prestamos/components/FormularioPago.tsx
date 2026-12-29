@@ -1,7 +1,7 @@
 "use client";
 
 import { useActionState, useState } from "react";
-import { registrarPago } from "@/app/acciones";
+import { registrarPago, type Resultado } from "@/app/acciones";
 import CampoTexto, { claseInput } from "@/components/CampoTexto";
 import { hoyISO } from "@/lib/fechas";
 import { plata } from "@/lib/format";
@@ -23,8 +23,22 @@ export default function FormularioPago({
   prestamo: PrestamoConCliente;
   datos: ResumenPrestamo;
 }) {
-  const [estado, accion, enviando] = useActionState(registrarPago, undefined);
-  const [elegida, setElegida] = useState<Opcion | null>(null);
+  const [tipo, setTipo] = useState<TipoPago | null>(null);
+  const [registrado, setRegistrado] = useState(false);
+
+  // Cuando se guarda bien, el formulario se cierra. Si quedaba abierto con el
+  // botón listo, un segundo toque registraba la cuota siguiente sin querer.
+  const [estado, accion, enviando] = useActionState(
+    async (previo: Resultado, datos: FormData) => {
+      const resultado = await registrarPago(previo, datos);
+      if (!resultado) {
+        setTipo(null);
+        setRegistrado(true);
+      }
+      return resultado;
+    },
+    undefined
+  );
 
   const opciones: Opcion[] =
     prestamo.modalidad === "mensual"
@@ -53,8 +67,11 @@ export default function FormularioPago({
           {
             tipo: "cuota",
             titulo: "Cobré una cuota",
-            detalle: `Cuota ${datos.cuotasPagadas + 1} de ${datos.cuotasTotal}`,
-            monto: datos.cuotaMonto ?? 0,
+            detalle:
+              datos.cuotasPagadas >= (datos.cuotasTotal ?? 0)
+                ? "El resto que quedó de la última"
+                : `Cuota ${datos.cuotasPagadas + 1} de ${datos.cuotasTotal}`,
+            monto: datos.proximoCobro,
           },
           {
             tipo: "total",
@@ -64,14 +81,27 @@ export default function FormularioPago({
           },
         ];
 
+  const elegida = opciones.find((opcion) => opcion.tipo === tipo);
+
   if (!elegida) {
     return (
       <div className="space-y-2">
+        {registrado && (
+          <p
+            role="status"
+            className="rounded-xl bg-emerald-50 dark:bg-emerald-900/30 px-3 py-2 text-sm font-medium text-emerald-800 dark:text-emerald-300"
+          >
+            ✓ Cobro registrado. Más abajo tenés el comprobante para mandarle.
+          </p>
+        )}
         {opciones.map((opcion) => (
           <button
             key={opcion.tipo}
             type="button"
-            onClick={() => setElegida(opcion)}
+            onClick={() => {
+              setTipo(opcion.tipo);
+              setRegistrado(false);
+            }}
             className="flex w-full items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 text-left active:bg-slate-50 dark:active:bg-slate-800"
           >
             <span className="min-w-0">
@@ -100,7 +130,7 @@ export default function FormularioPago({
         <p className="text-sm font-semibold text-brand-800 dark:text-brand-200">{elegida.titulo}</p>
         <button
           type="button"
-          onClick={() => setElegida(null)}
+          onClick={() => setTipo(null)}
           className="text-xs font-medium text-slate-600 dark:text-slate-400 underline"
         >
           Cambiar
@@ -111,7 +141,7 @@ export default function FormularioPago({
         <input
           name="monto"
           inputMode="decimal"
-          defaultValue={elegida.monto > 0 ? String(elegida.monto) : ""}
+          defaultValue={elegida.monto > 0 ? elegida.monto.toLocaleString("es-AR") : ""}
           placeholder="0"
           required={elegida.montoEditable}
           className={claseInput}

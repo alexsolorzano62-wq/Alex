@@ -6,14 +6,30 @@
  * `new Date("2026-08-07")` se interpreta como medianoche UTC.
  */
 
-/** Fecha de hoy segun el reloj del dispositivo, como "YYYY-MM-DD". */
-export function hoyISO(): string {
-  const ahora = new Date();
-  return [
-    ahora.getFullYear(),
-    String(ahora.getMonth() + 1).padStart(2, "0"),
-    String(ahora.getDate()).padStart(2, "0"),
-  ].join("-");
+const ZONA = "America/Argentina/Buenos_Aires";
+
+/**
+ * Fecha de hoy en Argentina, como "YYYY-MM-DD".
+ *
+ * La zona va escrita y no se toma del reloj de la maquina porque casi todo se
+ * calcula en el servidor, que corre en UTC: desde las 21 ya era "manana", y lo
+ * que vencia hoy figuraba vencido tres horas antes de tiempo.
+ */
+export function hoyISO(ahora: Date = new Date()): string {
+  const partesDe = new Intl.DateTimeFormat("en-US", {
+    timeZone: ZONA,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(ahora);
+  const parte = (tipo: string) => partesDe.find((p) => p.type === tipo)?.value ?? "";
+  return `${parte("year")}-${parte("month")}-${parte("day")}`;
+}
+
+/** Es una fecha "YYYY-MM-DD" que existe en el calendario. */
+export function esFecha(texto: string | null | undefined): texto is string {
+  if (!texto || !/^\d{4}-\d{2}-\d{2}$/.test(texto)) return false;
+  return sumarDias(texto, 0) === texto;
 }
 
 function partes(iso: string): [number, number, number] {
@@ -24,19 +40,27 @@ function partes(iso: string): [number, number, number] {
 /**
  * Suma meses calendario. Si el dia no existe en el mes destino, cae en el
  * ultimo dia de ese mes: 31/1 + 1 mes = 28/2 (o 29/2 en bisiesto).
+ *
+ * `diaFijo` es el dia que se pacto. Sin el, un prestamo del 31 que paso por
+ * febrero se quedaba en el 28 para siempre; con el, en marzo vuelve al 31.
  */
-export function sumarMeses(iso: string, meses: number): string {
+export function sumarMeses(iso: string, meses: number, diaFijo?: number): string {
   const [anio, mes, dia] = partes(iso);
   const total = (anio * 12 + (mes - 1)) + meses;
   const anioDestino = Math.floor(total / 12);
   const mesDestino = (total % 12) + 1;
   const ultimoDia = new Date(Date.UTC(anioDestino, mesDestino, 0)).getUTCDate();
-  const diaDestino = Math.min(dia, ultimoDia);
+  const diaDestino = Math.min(diaFijo ?? dia, ultimoDia);
   return [
     String(anioDestino).padStart(4, "0"),
     String(mesDestino).padStart(2, "0"),
     String(diaDestino).padStart(2, "0"),
   ].join("-");
+}
+
+/** El dia del mes: "2026-08-31" -> 31. */
+export function diaDe(iso: string): number {
+  return partes(iso)[2];
 }
 
 /** Suma dias corridos. */

@@ -30,7 +30,15 @@ export default function FormularioEditarPrestamo({
   const cuotaNum = parsearPesos(cuotaMonto) ?? 0;
   const tasaNum = parsearTasa(tasa) ?? 0;
 
-  const total = esPlan ? cuotaNum * cuotasNum : capitalNum * (1 + tasaNum / 100);
+  // Si no se tocó el plan vale el total pactado, que puede no ser cuota por
+  // cantidad cuando la división no da justa. Lo mismo hace el servidor.
+  const mismoPlan =
+    cuotasNum === prestamo.cuotas_total && cuotaNum === prestamo.cuota_monto;
+  const total = !esPlan
+    ? capitalNum * (1 + tasaNum / 100)
+    : mismoPlan && prestamo.total_a_devolver
+      ? prestamo.total_a_devolver
+      : cuotaNum * cuotasNum;
   const tasaReal = esPlan ? tasaImplicita(capitalNum, total) : tasaNum;
 
   return (
@@ -103,7 +111,7 @@ export default function FormularioEditarPrestamo({
         </CampoTexto>
         <CampoTexto
           etiqueta="Próximo vencimiento"
-          ayuda="Se corre solo con cada cobro."
+          ayuda="Se corre solo con cada cobro. Si lo cambiás, los que siguen se acomodan a esta fecha."
         >
           <input
             name="fecha_vencimiento"

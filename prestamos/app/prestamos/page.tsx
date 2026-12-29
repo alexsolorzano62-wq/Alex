@@ -2,6 +2,7 @@ import Link from "next/link";
 import Encabezado from "@/components/Encabezado";
 import NavInferior from "@/components/NavInferior";
 import ListaPrestamos from "@/components/ListaPrestamos";
+import PestanasPrestamos from "@/components/PestanasPrestamos";
 import { traerPrestamos } from "@/lib/datos";
 import { resolver } from "@/lib/agregados";
 import { hoyISO } from "@/lib/fechas";
@@ -18,6 +19,7 @@ export default async function PrestamosPage() {
       <Encabezado subtitulo="Todos los préstamos" />
 
       <main className="mx-auto max-w-5xl px-4 pb-28 pt-4">
+        <PestanasPrestamos activa="/prestamos" />
         <div className="mb-3 flex items-center justify-between">
           <h1 className="text-lg font-bold">Préstamos</h1>
           <Link

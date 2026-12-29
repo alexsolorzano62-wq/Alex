@@ -11,6 +11,9 @@ export type ResumenCliente = {
   enLaCalle: number;
   prestamosVigentes: number;
   tieneVencido: boolean;
+  /** Todo lo que se le prestó, y lo que dejó, contando los terminados. */
+  prestado: number;
+  resultado: number;
 };
 
 export default function ListaClientes({ clientes }: { clientes: ResumenCliente[] }) {
@@ -57,10 +60,30 @@ export default function ListaClientes({ clientes }: { clientes: ResumenCliente[]
                       <span className="ml-1 font-semibold text-red-600 dark:text-red-400">· vencido</span>
                     )}
                   </p>
+                  {cliente.prestado > 0 && (
+                    <p className="tabular text-xs text-slate-600 dark:text-slate-400">
+                      le prestaste {plata(cliente.prestado)} ·{" "}
+                      <span
+                        className={`font-semibold ${
+                          cliente.resultado < 0
+                            ? "text-red-600 dark:text-red-400"
+                            : "text-emerald-700 dark:text-emerald-400"
+                        }`}
+                      >
+                        {cliente.resultado < 0 ? "perdiste" : "ganaste"}{" "}
+                        {plata(Math.abs(cliente.resultado))}
+                      </span>
+                    </p>
+                  )}
                 </div>
                 {cliente.enLaCalle > 0 && (
-                  <span className="tabular shrink-0 text-sm font-bold text-slate-900 dark:text-slate-100">
-                    {plata(cliente.enLaCalle)}
+                  <span className="shrink-0 text-right">
+                    <span className="tabular block text-sm font-bold text-slate-900 dark:text-slate-100">
+                      {plata(cliente.enLaCalle)}
+                    </span>
+                    <span className="block text-xs text-slate-600 dark:text-slate-400">
+                      en la calle
+                    </span>
                   </span>
                 )}
               </Link>

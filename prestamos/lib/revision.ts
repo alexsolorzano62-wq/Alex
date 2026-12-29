@@ -1,5 +1,6 @@
-import { sumarMeses } from "@/lib/fechas";
-import { frecuenciaDe, siguienteVencimiento } from "@/lib/periodos";
+import { buscarCapitalizacion, capitalizadoSinAnotar, pesos } from "@/lib/calc";
+import { diaDe, mesDe } from "@/lib/fechas";
+import { correrVencimiento, diaPactado, frecuenciaDe, siguienteVencimiento } from "@/lib/periodos";
 import type { Frecuencia, Modalidad, PrestamoConCliente } from "@/lib/types";
 
 /** Un préstamo cuyo vencimiento guardado no coincide con sus cobros. */
@@ -22,13 +23,43 @@ export type Desfase = {
   cuotasPagadas: number;
   cuotasTotal: number | null;
   /**
-   * En los planes la fecha se deduce con certeza: primer vencimiento un período
-   * después del inicio, y uno más por cada cuota cobrada. En el interés mensual
-   * hay que suponer que el plazo original era de un mes, así que puede dar un
-   * falso aviso si lo pactaste a dos o tres.
+   * En los planes la fecha se deduce con certeza: primer vencimiento, y uno más
+   * por cada cuota cobrada. En el interés mensual, si no quedó guardado el
+   * primer vencimiento, hay que suponer que el plazo original era de un mes, así
+   * que puede dar un falso aviso si lo pactaste a dos o tres.
    */
   seguro: boolean;
 };
+
+/**
+ * Cuántas veces se le corrió el vencimiento a un préstamo desde que se hizo.
+ *
+ * Null cuando no se puede saber: un interés mensual con meses sin pagar de
+ * antes de que se anotaran, mezclados con entregas a cuenta.
+ */
+export function periodosCorridos(prestamo: PrestamoConCliente): number | null {
+  const pagos = prestamo.pagos ?? [];
+
+  if (prestamo.modalidad !== "mensual") {
+    // La última cuota no corre la fecha: ver `aplicarPago`.
+    const cuotas = pagos.filter((pago) => pago.tipo === "cuota").length;
+    return Math.min(cuotas, Math.max(0, (prestamo.cuotas_total ?? 1) - 1));
+  }
+
+  const intereses = pagos.filter((pago) => pago.tipo === "interes").length;
+  const anotadas = prestamo.capitalizaciones?.length ?? 0;
+
+  const sinAnotar = capitalizadoSinAnotar(prestamo, pagos);
+  if (sinAnotar === 0) return intereses + anotadas;
+  if (anotadas > 0 || pagos.some((pago) => pago.tipo === "capital")) return null;
+
+  const deducido = buscarCapitalizacion(
+    prestamo.capital_inicial,
+    prestamo.tasa_mensual,
+    (capital) => pesos(capital - prestamo.capital_inicial) === sinAnotar
+  );
+  return deducido ? intereses + deducido.meses : null;
+}
 
 /**
  * La fecha de vencimiento que le corresponde a un préstamo por sus cobros.
@@ -36,23 +67,39 @@ export type Desfase = {
  * Es la cuenta que hace la app cada vez que registra un pago. Repetirla desde
  * cero sirve para detectar los préstamos que quedaron corridos —los que
  * perdieron el paso cuando borrar un cobro no revertía el vencimiento.
+ *
+ * Null si no se puede deducir con lo que hay guardado.
  */
-export function vencimientoEsperado(prestamo: PrestamoConCliente): string {
-  const pagos = prestamo.pagos ?? [];
-
-  if (prestamo.modalidad === "mensual") {
-    const intereses = pagos.filter((pago) => pago.tipo === "interes").length;
-    return sumarMeses(prestamo.fecha_inicio, 1 + intereses);
-  }
+export function vencimientoEsperado(prestamo: PrestamoConCliente): string | null {
+  const periodos = periodosCorridos(prestamo);
+  if (periodos == null) return null;
 
   const frecuencia = frecuenciaDe(prestamo);
-  const cuotas = pagos.filter((pago) => pago.tipo === "cuota").length;
+  return prestamo.primer_vencimiento
+    ? correrVencimiento(prestamo.primer_vencimiento, frecuencia, periodos)
+    : correrVencimiento(prestamo.fecha_inicio, frecuencia, periodos + 1);
+}
 
-  let fecha = prestamo.fecha_inicio;
-  for (let i = 0; i < cuotas + 1; i++) {
-    fecha = siguienteVencimiento(fecha, frecuencia);
-  }
-  return fecha;
+/**
+ * El primer vencimiento que hay que guardar para que un préstamo venza en
+ * `vencimiento` según los cobros que tiene.
+ *
+ * Cuando la fecha se corrige a mano es una decisión, no un desfase: el
+ * calendario se reacomoda alrededor de ella y la revisión no vuelve a marcarla.
+ * Null si es el de siempre, un período después del inicio.
+ */
+export function primerVencimientoPara(
+  prestamo: PrestamoConCliente,
+  vencimiento: string
+): string | null {
+  const periodos = periodosCorridos(prestamo);
+  if (periodos == null) return prestamo.primer_vencimiento ?? null;
+
+  const frecuencia = frecuenciaDe(prestamo);
+  const primero = correrVencimiento(vencimiento, frecuencia, -periodos);
+  return primero === siguienteVencimiento(prestamo.fecha_inicio, frecuencia)
+    ? null
+    : primero;
 }
 
 /**
@@ -66,7 +113,8 @@ export function vencimientoEsperado(prestamo: PrestamoConCliente): string {
 function periodosEntre(
   desde: string,
   hasta: string,
-  frecuencia: Frecuencia
+  frecuencia: Frecuencia,
+  dia: number
 ): { periodos: number; enGrilla: boolean } {
   if (desde === hasta) return { periodos: 0, enGrilla: true };
 
@@ -75,11 +123,21 @@ function periodosEntre(
 
   let fecha = origen;
   for (let pasos = 1; pasos <= 240; pasos++) {
-    fecha = siguienteVencimiento(fecha, frecuencia);
+    fecha = siguienteVencimiento(fecha, frecuencia, dia);
     if (fecha === destino) return { periodos: adelante ? pasos : -pasos, enGrilla: true };
     if (fecha > destino) return { periodos: adelante ? pasos : -pasos, enGrilla: false };
   }
   return { periodos: adelante ? 240 : -240, enGrilla: false };
+}
+
+/**
+ * Las dos fechas son fin del mismo mes.
+ *
+ * Los préstamos del 29, 30 y 31 que pasaron por un febrero quedaron guardados en
+ * el 28. No perdieron ninguna cuota: es el calendario, y no hay nada que revisar.
+ */
+function mismoFinDeMes(a: string, b: string): boolean {
+  return mesDe(a) === mesDe(b) && diaDe(a) >= 28 && diaDe(b) >= 28;
 }
 
 /**
@@ -95,10 +153,19 @@ export function revisarVencimientos(prestamos: PrestamoConCliente[]): Desfase[] 
     if (prestamo.estado !== "vigente") continue;
 
     const esperado = vencimientoEsperado(prestamo);
-    if (esperado === prestamo.fecha_vencimiento) continue;
+    if (esperado == null || esperado === prestamo.fecha_vencimiento) continue;
 
     const frecuencia = frecuenciaDe(prestamo);
-    const distancia = periodosEntre(esperado, prestamo.fecha_vencimiento, frecuencia);
+    if (frecuencia === "mensual" && mismoFinDeMes(esperado, prestamo.fecha_vencimiento)) {
+      continue;
+    }
+
+    const distancia = periodosEntre(
+      esperado,
+      prestamo.fecha_vencimiento,
+      frecuencia,
+      diaPactado(prestamo)
+    );
     desfasados.push({
       prestamoId: prestamo.id,
       cliente: prestamo.cliente?.nombre ?? "Sin nombre",
@@ -110,7 +177,7 @@ export function revisarVencimientos(prestamos: PrestamoConCliente[]): Desfase[] 
       enGrilla: distancia.enGrilla,
       cuotasPagadas: (prestamo.pagos ?? []).filter((p) => p.tipo === "cuota").length,
       cuotasTotal: prestamo.cuotas_total,
-      seguro: prestamo.modalidad !== "mensual",
+      seguro: prestamo.modalidad !== "mensual" || prestamo.primer_vencimiento != null,
     });
   }
 

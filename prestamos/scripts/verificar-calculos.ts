@@ -12,6 +12,14 @@ import { sumarSemanas, sumarDias } from "@/lib/fechas";
 import { siguienteVencimiento, datosFrecuencia, textoCuotas } from "@/lib/periodos";
 import { mesDe, nombreMes } from "@/lib/fechas";
 import type { Prestamo } from "@/lib/types";
+import { capitalizarYAnotar, deshacerCapitalizacion } from "@/lib/calc";
+import { esFecha, hoyISO } from "@/lib/fechas";
+import { esFrecuencia, frecuenciaCadaDias } from "@/lib/periodos";
+import { armarPrestamo, vencimientoDeSiempre } from "@/lib/armado";
+import { primerVencimientoPara } from "@/lib/revision";
+import { cobrosDe, cuentaDe, fechaDeCierre, historialPorMes, movimientosDe, nombreCuota } from "@/lib/historial";
+import { cronogramaDe } from "@/lib/agregados";
+import { plata } from "@/lib/format";
 
 let fallos = 0;
 function chequear(nombre: string, obtenido: unknown, esperado: unknown) {
@@ -868,6 +876,334 @@ chequear("un corrimiento de verdad si cae en la grilla", aviso.enGrilla, true);
 
 chequear("los peores van primero",
   revisarVencimientos([corrido, tresDeMas, atras]).map((d) => d.periodos), [3, -2, 1]);
+}
+
+
+// Numeros al azar pero siempre los mismos: si algo falla, se repite igual.
+function azarDe(semilla: number) {
+  let x = semilla;
+  const sig = () => { x = (x * 1103515245 + 12345) % 2147483648; return x / 2147483648; };
+  return {
+    entre: (a: number, b: number) => a + Math.floor(sig() * (b - a + 1)),
+    uno: <T,>(lista: readonly T[]) => lista[Math.floor(sig() * lista.length)],
+  };
+}
+let sello = 0;
+const pagoDe = (prestamo_id: string, fecha: string, monto: number, tipo: "interes" | "capital" | "cuota" | "total") => ({
+  id: `z${++sello}`, prestamo_id, fecha, monto, tipo, nota: null,
+  created_at: new Date(Date.UTC(2026, 0, 1) + sello * 1000).toISOString() });
+const FORMULARIO: Record<string, string> = {
+  modalidad: "personalizado", capital: "200.000", tasa: "30", fecha_inicio: "2026-09-01",
+  primer_vencimiento: "", plazo_meses: "1", cuotas: "3", semanas: "16", semanas_otro: "",
+  frecuencia: "semanal", cada_dias: "10", cantidad: "12", precio: "mes", redondeo: "100",
+  total_manual: "", cuota_manual: "" };
+const armar = (cambios: Record<string, string>) => {
+  const f = { ...FORMULARIO, ...cambios };
+  return armarPrestamo((c) => f[c]);
+};
+function guardado(cambios: Record<string, string>, id = "g1", cliente = "Gina"): PrestamoConCliente {
+  const armado = armar(cambios);
+  if (!armado.fila) throw new Error(armado.error);
+  return { ...armado.fila, id, cliente_id: `c-${cliente}`, estado: "vigente", observacion: null,
+    created_at: "", cliente: { id: `c-${cliente}`, nombre: cliente, telefono: null }, pagos: [] };
+}
+
+{
+console.log("--- El dia de hoy es el de Argentina, no el del servidor ---");
+chequear("a las 22 en Argentina sigue siendo hoy", hoyISO(new Date("2026-09-12T01:00:00Z")), "2026-09-11");
+chequear("a las 00:01 ya es el dia siguiente", hoyISO(new Date("2026-09-12T03:01:00Z")), "2026-09-12");
+chequear("una fecha que existe", esFecha("2028-02-29"), true);
+chequear("una que no existe", esFecha("2026-02-29"), false);
+chequear("y una vacia", esFecha(""), false);
+}
+
+{
+console.log("--- Cada cuanto paga: cualquier cantidad de dias ---");
+chequear("todos los dias", siguienteVencimiento("2026-09-30", "cada-1"), "2026-10-01");
+chequear("cada 10 dias", siguienteVencimiento("2026-09-25", "cada-10"), "2026-10-05");
+chequear("ida y vuelta", vencimientoAnterior("2026-10-05", "cada-10"), "2026-09-25");
+chequear("cada 7 dias es semanal", frecuenciaCadaDias(7), "semanal");
+chequear("cada 15 dias es quincenal", frecuenciaCadaDias(15), "quincenal");
+chequear("30 cuotas diarias", textoCuotas(30, "cada-1"), "30 cuotas diarias");
+chequear("1 cuota diaria", textoCuotas(1, "cada-1"), "1 cuota diaria");
+chequear("6 cuotas cada 10 dias", textoCuotas(6, "cada-10"), "6 cuotas cada 10 días");
+chequear("lo que no es una frecuencia se rechaza",
+  ["", "cada-0", "cada-", "cada-999", "cada-1.5", "anual", "cada-10; drop"].map((t) => esFrecuencia(t)),
+  [false, false, false, false, false, false, false]);
+
+console.log("--- El dia pactado sobrevive a febrero ---");
+const del31 = guardado({ modalidad: "cuotas", cuotas: "4", fecha_inicio: "2025-12-31" });
+chequear("primer vencimiento", del31.fecha_vencimiento, "2026-01-31");
+chequear("las fechas del plan", cronogramaDe(resolver([del31], "2026-01-01")[0], "2026-01-01").map((c) => c.fecha),
+  ["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30"]);
+let q: PrestamoConCliente = del31;
+const fechasReales = [q.fecha_vencimiento];
+for (let i = 0; i < 3; i++) {
+  const pago = pagoDe("g1", q.fecha_vencimiento, q.cuota_monto!, "cuota");
+  q = { ...q, ...aplicarPago(q, pago, q.pagos), pagos: [...q.pagos, pago] };
+  fechasReales.push(q.fecha_vencimiento);
+}
+chequear("cobrando una por una da las mismas", fechasReales, ["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30"]);
+chequear("y no se marca como corrido", revisarVencimientos([q]).length, 0);
+chequear("uno viejo que quedo en el 28 tampoco", revisarVencimientos([{ ...q, fecha_vencimiento: "2026-04-28" }]).length, 0);
+}
+
+{
+console.log("--- Plan personalizado: las cuatro formas de ponerle precio ---");
+const plan = (c: Record<string, string>) => {
+  const a = armar(c);
+  return a.fila ? [a.fila.cuotas_total, a.fila.cuota_monto, a.total, a.interes] : a.error;
+};
+chequear("30% por mes, 12 semanales = 3 meses", plan({}), [12, 31700, 380400, 180400]);
+chequear("6 semanales son un mes y medio", plan({ cantidad: "6", redondeo: "1" }), [6, 48333, 289998, 89998]);
+chequear("30% del plan, dure lo que dure", plan({ precio: "plan", redondeo: "1" }), [12, 21667, 260004, 60004]);
+chequear("total cerrado: se respeta exacto", plan({ precio: "total", total_manual: "256.110", cantidad: "3", frecuencia: "mensual" }), [3, 85370, 256110, 56110]);
+chequear("total que no divide: la cuota redondea, el total no", plan({ capital: "100.000", precio: "total", total_manual: "130.000", cantidad: "3" }), [3, 43333, 130000, 30000]);
+chequear("cuota fija", plan({ precio: "cuota", cuota_manual: "25.000", cantidad: "10" }), [10, 25000, 250000, 50000]);
+chequear("diario", plan({ capital: "100.000", cantidad: "30", frecuencia: "cada-1", precio: "mes", redondeo: "10" }), [30, 4330, 129900, 29900]);
+chequear("cada 10 dias", armar({ frecuencia: "dias", cada_dias: "10" }).fila?.frecuencia, "cada-10");
+chequear("redondeo mas grande que la cuota: no la deja en cero", plan({ capital: "1.000", cantidad: "30", frecuencia: "cada-1", redondeo: "1000" }), [30, 43, 1290, 290]);
+// Lo que quedo escrito en otro campo no se cuela.
+chequear("una cuota vieja no pisa la tasa", plan({ cuota_manual: "99.999", total_manual: "999.999" }), [12, 31700, 380400, 180400]);
+
+console.log("--- Lo que no tiene sentido no se guarda ---");
+chequear("sin monto", armar({ capital: "" }).error, "Poné el monto prestado.");
+chequear("sin cuotas", armar({ cantidad: "" }).error, "Poné en cuántas cuotas lo devuelve.");
+chequear("cuotas con decimales", armar({ cantidad: "12,5" }).error, "Poné en cuántas cuotas lo devuelve.");
+chequear("cero cuotas", armar({ cantidad: "0" }).error, "Poné en cuántas cuotas lo devuelve.");
+chequear("cada cero dias", armar({ frecuencia: "dias", cada_dias: "0" }).error, "Poné cada cuántos días paga, de 1 a 365.");
+chequear("un cero de menos en la cuota", armar({ precio: "cuota", cuota_manual: "2.500", cantidad: "10" }).error,
+  "Así te devuelve $25.000, menos de los $200.000 que prestás. Revisá los números.");
+chequear("vence antes de empezar", armar({ primer_vencimiento: "2026-08-31" }).error, "El primer vencimiento no puede ser antes de la fecha de inicio.");
+chequear("una fecha que no existe", armar({ primer_vencimiento: "2026-02-30" }).error, "Revisá la fecha del primer vencimiento.");
+chequear("semanal fuera de lista, sin cuota", armar({ modalidad: "semanal", semanas: "otro", semanas_otro: "14" }).error, "Poné de cuánto es la cuota semanal.");
+chequear("semanal fuera de lista, con cuota",
+  (({ fila }) => [fila?.cuotas_total, fila?.total_a_devolver])(armar({ modalidad: "semanal", semanas: "otro", semanas_otro: "14", cuota_manual: "20.000" })), [14, 280000]);
+
+console.log("--- Las cuatro modalidades se arman como antes ---");
+const mens = armar({ modalidad: "mensual", plazo_meses: "1" });
+chequear("mensual", [mens.fila?.capital_actual, mens.fila?.tasa_mensual, mens.fila?.fecha_vencimiento, mens.fila?.cuotas_total, mens.fila?.primer_vencimiento],
+  [200000, 30, "2026-10-01", null, null]);
+chequear("mensual a tres meses guarda el primer vencimiento", armar({ modalidad: "mensual", plazo_meses: "3" }).fila?.primer_vencimiento, "2026-12-01");
+const sem = armar({ modalidad: "semanal", semanas: "16" });
+chequear("semanal de lista", [sem.fila?.cuota_monto, sem.fila?.fecha_vencimiento, sem.fila?.frecuencia], [cuotaSemanal(200000, 16)!.cuota, "2026-09-08", "semanal"]);
+chequear("cuotas mensuales", (({ fila }) => [fila?.cuota_monto, fila?.total_a_devolver, fila?.fecha_vencimiento, fila?.frecuencia])(armar({ modalidad: "cuotas" })), [86667, 260000, "2026-10-01", "mensual"]);
+chequear("la fecha de siempre no se guarda como pactada", armar({ primer_vencimiento: "2026-09-08" }).fila?.primer_vencimiento, null);
+chequear("una elegida, si", armar({ primer_vencimiento: "2026-09-11" }).fila?.primer_vencimiento, "2026-09-11");
+chequear("la fecha de siempre se sabe aunque falte el monto", vencimientoDeSiempre((c) => ({ ...FORMULARIO, capital: "" } as Record<string, string>)[c]), "2026-09-08");
+}
+
+{
+console.log("--- Mil planes al azar: el cronograma siempre suma el total ---");
+const azar = azarDe(7);
+let malSuma = 0, malCantidad = 0, malCapital = 0, malNumero = 0, armados = 0;
+for (let i = 0; i < 1000; i++) {
+  const capital = azar.entre(5, 900) * 1000;
+  const a = armar({
+    capital: String(capital), cantidad: String(azar.entre(1, 60)), tasa: String(azar.entre(0, 80)),
+    frecuencia: azar.uno(["cada-1", "semanal", "quincenal", "mensual", "dias"]), cada_dias: String(azar.entre(1, 40)),
+    precio: azar.uno(["mes", "plan", "total"]), redondeo: azar.uno(["1", "10", "100"]),
+    total_manual: String(capital + azar.entre(0, 400000)), fecha_inicio: `2026-01-${String(azar.entre(1, 31)).padStart(2, "0")}` });
+  if (!a.fila) continue; // el redondeo hacia abajo puede dejarlo a perdida
+  armados++;
+  const p = { ...a.fila, id: "r", cliente_id: "c", estado: "vigente", observacion: null, created_at: "", cliente: { id: "c", nombre: "R", telefono: null }, pagos: [] } as PrestamoConCliente;
+  const r = resolver([p], p.fecha_inicio)[0];
+  const cuotas = cronogramaDe(r, p.fecha_inicio);
+  if (cuotas.reduce((s, c) => s + c.monto, 0) !== a.total) malSuma++;
+  if (cuotas.length !== r.datos.cuotasRestantes) malCantidad++;
+  if (cuotas.reduce((s, c) => s + c.capital, 0) !== a.fila.capital_inicial) malCapital++;
+  if (!cuotas.every((c) => Number.isFinite(c.monto) && c.monto > 0)) malNumero++;
+}
+chequear("se armaron casi todos", armados > 900, true);
+chequear("ninguno pierde un peso", malSuma, 0);
+chequear("las cuotas que faltan son las del cronograma", malCantidad, 0);
+chequear("el capital del cronograma es lo prestado", malCapital, 0);
+chequear("ninguna cuota en cero ni infinita", malNumero, 0);
+}
+
+{
+console.log("--- La ultima cuota es lo que falta ---");
+const tres = guardado({ modalidad: "cuotas", capital: "100.000", cuotas: "3", total_manual: "130.000" });
+const con = (p: PrestamoConCliente, montos: number[]) => montos.reduce((acc, monto) => {
+  const pago = pagoDe("g1", acc.fecha_vencimiento, monto, "cuota");
+  return { ...acc, ...aplicarPago(acc, pago, acc.pagos), pagos: [...acc.pagos, pago] };
+}, p);
+const dos = con(tres, [43333, 43333]);
+const dDos = resumen(dos, dos.pagos, "2026-10-15");
+chequear("la 3a de 130.000 es de 43.334", dDos.proximoCobro, 43334);
+chequear("el mensaje dice ese monto", variablesDePrestamo(dos, dDos, "Gina", "2026-10-15").cuota, "$43.334");
+const listo = con(dos, [dDos.proximoCobro]);
+chequear("al cobrarla queda pagado", listo.estado, "pagado");
+chequear("y entraron los 130.000 justos", resumen(listo, listo.pagos, "2026-12-15").cobrado, 130000);
+const corta = con(dos, [30000]);
+const dCorta = resumen(corta, corta.pagos, "2026-12-15");
+chequear("si en la ultima paga menos, no se cierra", corta.estado, "vigente");
+chequear("y se sigue debiendo la diferencia", [dCorta.aDevolver, dCorta.proximoCobro, dCorta.cuotasRestantes], [13334, 13334, 1]);
+chequear("desde la misma fecha de esa cuota", corta.fecha_vencimiento, dos.fecha_vencimiento);
+chequear("la proyeccion la muestra", cronogramaDe(resolver([corta], "2026-12-15")[0], "2026-12-15").map((c) => c.monto), [13334]);
+chequear("y no se marca como corrido", revisarVencimientos([corta]).length, 0);
+chequear("el cobro del resto no es la cuota 4 de 3", nombreCuota(4, 3), "Resto del plan");
+const saldada = con(corta, [13334]);
+chequear("al pagar el resto, se cierra", saldada.estado, "pagado");
+const cerradoAntes = { ...dos, ...aplicarPago(dos, { tipo: "total", monto: 20000 }, dos.pagos) };
+chequear("saldar por menos cierra igual: es un arreglo", cerradoAntes.estado, "pagado");
+
+const vCerrado = variablesDePrestamo(listo, resumen(listo, listo.pagos, "2026-12-15"), "Gina", "2026-12-15", listo.pagos[2]);
+const recibo = aplicarPlantilla(PLANTILLAS_POR_DEFECTO.comprobante.cuotas, vCerrado);
+chequear("el recibo del ultimo pago no inventa otro vencimiento", /vencimiento|quedan/i.test(recibo), false);
+chequear("y dice que el saldo es cero", recibo.includes("Saldo: $0"), true);
+}
+
+{
+console.log("--- Borrar cualquier cobro deja todo como si no hubiera existido ---");
+const azar = azarDe(99);
+const registrarTodos = (p: PrestamoConCliente, pagos: ReturnType<typeof pagoDe>[]) => {
+  let actual = p; let cortado = false;
+  for (const pago of pagos) {
+    if (actual.estado !== "vigente") { cortado = true; break; }
+    actual = { ...actual, ...aplicarPago(actual, pago, actual.pagos), pagos: [...actual.pagos, pago] };
+  }
+  return { actual, cortado };
+};
+const huella = (p: Prestamo) => `${p.fecha_vencimiento}|${p.capital_actual}|${p.estado}`;
+let probados = 0; const malos: string[] = [];
+for (let i = 0; i < 4000; i++) {
+  const mensual = azar.uno([true, false]);
+  const inicio = `2025-${azar.uno(["01", "10", "12"])}-${String(azar.entre(1, 31)).padStart(2, "0")}`;
+  const p = guardado(mensual
+    ? { modalidad: "mensual", capital: "100.000", fecha_inicio: inicio }
+    : { capital: "100.000", cantidad: String(azar.entre(2, 6)), frecuencia: azar.uno(["semanal", "mensual", "cada-10"]), fecha_inicio: inicio });
+  const pagos: ReturnType<typeof pagoDe>[] = [];
+  let actual = p;
+  for (let k = azar.entre(1, 7); k > 0 && actual.estado === "vigente"; k--) {
+    const d = resumen(actual, actual.pagos, "2026-01-01");
+    const tipo = mensual ? azar.uno(["interes", "interes", "capital", "total"] as const) : azar.uno(["cuota", "cuota", "cuota", "total"] as const);
+    const monto = tipo === "interes" ? d.interes
+      : tipo === "capital" ? azar.uno([20000, d.capital])
+      : tipo === "total" ? d.aDevolver
+      : azar.uno([d.proximoCobro, d.proximoCobro, 5000]);
+    const pago = pagoDe("g1", "2026-01-01", Math.min(monto, tipo === "capital" ? d.capital : monto), tipo);
+    pagos.push(pago);
+    actual = registrarTodos(p, pagos).actual;
+  }
+  const cual = azar.entre(0, pagos.length - 1);
+  const quedan = pagos.filter((_, j) => j !== cual);
+  const revertido = { ...actual, ...revertirPago(actual, pagos[cual], quedan) };
+  const { actual: sinEl, cortado } = registrarTodos(p, quedan);
+  if (cortado) continue;
+  probados++;
+  if (huella(revertido) !== huella(sinEl)) {
+    malos.push(`${p.modalidad} ${p.frecuencia} ${inicio} [${pagos.map((x) => `${x.tipo}:${x.monto}`)}] sin ${cual}: ${huella(revertido)} vs ${huella(sinEl)}`);
+  }
+}
+chequear("se probaron miles de casos", probados > 3000, true);
+chequear("todos vuelven exactamente atras", malos.slice(0, 3), []);
+}
+
+{
+console.log("--- No pago este mes: queda anotado y se puede deshacer ---");
+const m = guardado({ modalidad: "mensual", fecha_inicio: "2026-06-10" });
+const uno = { ...m, ...capitalizarYAnotar(m, "2026-07-12") };
+const dosM = { ...uno, ...capitalizarYAnotar(uno, "2026-08-11") };
+chequear("dos meses sin pagar: 200.000 -> 260.000 -> 338.000", [uno.capital_actual, dosM.capital_actual], [260000, 338000]);
+chequear("quedan anotados", dosM.capitalizaciones, [{ fecha: "2026-07-12", interes: 60000 }, { fecha: "2026-08-11", interes: 78000 }]);
+chequear("la revision no los toma por un error", revisarVencimientos([dosM]).length, 0);
+const atras = { ...dosM, ...deshacerCapitalizacion(dosM)! };
+chequear("deshacer vuelve al mes anterior", [atras.capital_actual, atras.fecha_vencimiento, atras.capitalizaciones], [uno.capital_actual, uno.fecha_vencimiento, uno.capitalizaciones]);
+chequear("sin nada anotado no hay que deshacer", deshacerCapitalizacion(m), null);
+
+// Los de antes de la migracion, que subieron el capital sin anotar nada.
+const viejo = { ...dosM, capitalizaciones: undefined };
+chequear("los viejos se deducen y tampoco se marcan", [vencimientoEsperado(viejo), revisarVencimientos([viejo]).length], [viejo.fecha_vencimiento, 0]);
+const mezclado = { ...viejo, capital_actual: 308000, pagos: [pagoDe("g1", "2026-08-20", 30000, "capital")] };
+chequear("si no se puede saber, no se inventa", vencimientoEsperado(mezclado), null);
+
+// Saldar uno con meses sumados y borrar ese cobro.
+const saldo = pagoDe("g1", "2026-09-05", 338000 + 101400, "total");
+const cerrado = { ...dosM, ...aplicarPago(dosM, saldo, []) };
+chequear("borrar el saldo devuelve el capital con lo sumado", revertirPago(cerrado, saldo, []), { estado: "vigente", capital_actual: 338000 });
+const cerradoViejo = { ...cerrado, capitalizaciones: undefined };
+chequear("tambien en uno viejo, sin anotaciones", revertirPago(cerradoViejo, saldo, []), { estado: "vigente", capital_actual: 338000 });
+}
+
+{
+console.log("--- Una fecha corregida a mano no es un error ---");
+const azar = azarDe(31);
+let marcados = 0;
+for (let i = 0; i < 500; i++) {
+  let p = guardado({ cantidad: "20", frecuencia: azar.uno(["semanal", "quincenal", "mensual", "cada-10", "cada-1"]), fecha_inicio: `2026-01-${String(azar.entre(1, 31)).padStart(2, "0")}` });
+  for (let k = azar.entre(0, 8); k > 0; k--) {
+    const pago = pagoDe("g1", p.fecha_vencimiento, p.cuota_monto!, "cuota");
+    p = { ...p, ...aplicarPago(p, pago, p.pagos), pagos: [...p.pagos, pago] };
+  }
+  const nueva = sumarDias(p.fecha_vencimiento, azar.entre(-3, 25));
+  p = { ...p, fecha_vencimiento: nueva, primer_vencimiento: primerVencimientoPara(p, nueva) };
+  for (let k = azar.entre(0, 5); k > 0; k--) {
+    const pago = pagoDe("g1", p.fecha_vencimiento, p.cuota_monto!, "cuota");
+    p = { ...p, ...aplicarPago(p, pago, p.pagos), pagos: [...p.pagos, pago] };
+  }
+  marcados += revisarVencimientos([p]).length;
+}
+chequear("500 prorrogas: ninguna queda marcada", marcados, 0);
+const elegida = guardado({ primer_vencimiento: "2026-09-11" });
+chequear("una primera cuota pactada tampoco", revisarVencimientos([elegida]).length, 0);
+}
+
+{
+console.log("--- El historial cierra con las fichas ---");
+const ana1 = guardado({ capital: "100.000", cantidad: "4", precio: "cuota", cuota_manual: "32.500", fecha_inicio: "2026-05-04" }, "h1", "Ana");
+const ana2 = guardado({ modalidad: "mensual", capital: "200.000", fecha_inicio: "2026-07-10" }, "h2", "Ana");
+const beto = guardado({ capital: "100.000", cantidad: "10", precio: "cuota", cuota_manual: "13.000", fecha_inicio: "2026-06-01" }, "h3", "Beto");
+const cobrar = (p: PrestamoConCliente, lista: [string, number, "interes" | "capital" | "cuota" | "total"][]) =>
+  lista.reduce((acc, [fecha, monto, tipo]) => {
+    const pago = pagoDe(p.id, fecha, monto, tipo);
+    return { ...acc, ...aplicarPago(acc, pago, acc.pagos), pagos: [...acc.pagos, pago] };
+  }, p);
+const A1 = cobrar(ana1, [["2026-05-11", 32500, "cuota"], ["2026-05-18", 32500, "cuota"], ["2026-05-25", 32500, "cuota"], ["2026-06-01", 32500, "cuota"]]);
+let A2 = cobrar(ana2, [["2026-08-10", 60000, "interes"]]);
+A2 = { ...A2, ...capitalizarYAnotar(A2, "2026-09-10") };
+// Beto pago 3 cuotas y se arreglo por menos de lo que se le presto.
+const B = cobrar(beto, [["2026-06-08", 13000, "cuota"], ["2026-06-15", 13000, "cuota"], ["2026-06-22", 13000, "cuota"], ["2026-07-30", 40000, "total"]]);
+const HOY_H = "2026-09-20";
+const resH = resolver([A1, A2, B], HOY_H);
+
+const deAna = cuentaDe(resH.filter((x) => x.prestamo.cliente_id === "c-Ana"));
+chequear("Ana: prestado, cobrado, ganancia", [deAna.prestado, deAna.cobrado, deAna.ganancia], [300000, 190000, 30000]);
+chequear("Ana: uno vigente y uno terminado", [deAna.prestamos, deAna.vigentes, deAna.cerrados], [2, 1, 1]);
+chequear("Ana: desde el primer prestamo", deAna.desde, "2026-05-04");
+chequear("Ana: debe 260.000 mas el mes", deAna.porCobrar, 338000);
+chequear("Ana: si paga todo deja lo cobrado mas lo que falta menos lo prestado", deAna.gananciaAlTerminar, 190000 + 338000 - 300000);
+chequear("Ana: rinde 10% sobre lo prestado", deAna.rendimiento, 10);
+const deBeto = cuentaDe(resH.filter((x) => x.prestamo.cliente_id === "c-Beto"));
+chequear("Beto: se perdieron 21.000 y se dice", [deBeto.ganancia, deBeto.perdido, deBeto.gananciaAlTerminar], [0, 21000, -21000]);
+chequear("Beto: el resultado es la perdida", [deBeto.resultado, deBeto.rendimiento], [-21000, -21]);
+chequear("la fecha en que termino", [fechaDeCierre(B), fechaDeCierre(A2)], ["2026-07-30", null]);
+
+const total = cuentaDe(resH);
+chequear("prestado = recuperado + falta + perdido", total.recuperado + total.faltaRecuperar + total.perdido, total.prestado);
+chequear("cobrado = recuperado + ganancia", total.recuperado + total.ganancia, total.cobrado);
+chequear("los clientes suman la cartera", deAna.prestado + deBeto.prestado, total.prestado);
+chequear("la ganancia es la del inicio", total.ganancia, totalesDe(resH).gananciaCobrada);
+
+const movs = movimientosDe([A1, A2, B]);
+const suma = (f: (m: (typeof movs)[number]) => number) => movs.reduce((a, m) => a + f(m), 0);
+chequear("el historial suma todo lo prestado", suma((m) => m.salio), total.prestado);
+chequear("todo lo cobrado", suma((m) => m.entro), total.cobrado);
+chequear("toda la ganancia", suma((m) => m.ganancia), total.ganancia);
+chequear("la perdida, en el cobro que lo cerro", movs.filter((m) => m.perdido > 0).map((m) => [m.fecha, m.perdido]), [["2026-07-30", 21000]]);
+chequear("y ganancia menos perdida da el resultado", suma((m) => m.ganancia - m.perdido), total.resultado);
+chequear("lo negativo se escribe con el signo adelante", [plata(-18000), plata(0), plata(-0.2), plata(1500)], ["\u2212$18.000", "$0", "$0", "$1.500"]);
+chequear("y el mes sin pagar, que no movio plata", [suma((m) => m.sumado), movs.filter((m) => m.sumado > 0).every((m) => m.entro === 0 && m.salio === 0)], [60000, true]);
+chequear("va del mas nuevo al mas viejo", movs.every((m, i) => i === 0 || movs[i - 1].fecha >= m.fecha), true);
+chequear("el prestamo es lo primero que paso", movs[movs.length - 1].titulo, "Le prestaste");
+
+const porMesH = historialPorMes(movs);
+const delResumen = resumenPorMes([A1, A2, B], HOY_H, 12);
+chequear("cada mes da igual que en Resumen", porMesH.every((h) => {
+  const r = delResumen.find((x) => x.mes === h.mes)!;
+  return r.prestado === h.prestado && r.cobrado === h.cobrado && r.ganancia === h.ganancia;
+}), true);
+chequear("los cobros sueltos son los mismos", cobrosDe([A1, A2, B]).length, movs.filter((m) => m.entro > 0).length);
 }
 
 console.log(fallos === 0 ? "\nTODO OK" : `\n${fallos} FALLAS`);

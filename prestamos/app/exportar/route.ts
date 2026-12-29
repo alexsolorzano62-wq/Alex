@@ -1,5 +1,6 @@
-import { traerClientes, traerPagos, traerPrestamos } from "@/lib/datos";
+import { traerClientes, traerPrestamos } from "@/lib/datos";
 import { numerarCuotas, resumen } from "@/lib/calc";
+import { cobrosDe, fechaDeCierre } from "@/lib/historial";
 import { hoyISO } from "@/lib/fechas";
 import { descripcionPlan } from "@/lib/format";
 
@@ -34,7 +35,7 @@ export async function GET(request: Request) {
     ];
   } else if (que === "cobros") {
     nombre = "cobros";
-    const pagos = await traerPagos();
+    const pagos = cobrosDe(await traerPrestamos());
 
     // Los cobros vienen de todos los préstamos, así que se numeran por préstamo.
     const porPrestamo = new Map<string, typeof pagos>();
@@ -62,7 +63,7 @@ export async function GET(request: Request) {
     nombre = "prestamos";
     const prestamos = await traerPrestamos();
     filas = [
-      ["Cliente", "Modalidad", "Prestado", "Plan", "A devolver", "Cobrado", "Capital recuperado", "Ganancia", "Falta recuperar", "Inicio", "Vence", "Estado", "Cuotas atrasadas", "Observación"],
+      ["Cliente", "Modalidad", "Prestado", "Plan", "A devolver", "Cobrado", "Capital recuperado", "Ganancia", "Falta recuperar", "Inicio", "Vence", "Terminó", "Estado", "Cuotas atrasadas", "Observación"],
       ...prestamos.map((prestamo) => {
         const datos = resumen(prestamo, prestamo.pagos ?? [], hoy);
         return [
@@ -77,6 +78,7 @@ export async function GET(request: Request) {
           datos.faltaRecuperar,
           prestamo.fecha_inicio,
           prestamo.fecha_vencimiento,
+          fechaDeCierre(prestamo) ?? "",
           prestamo.estado,
           datos.cuotasAtrasadas,
           prestamo.observacion ?? "",

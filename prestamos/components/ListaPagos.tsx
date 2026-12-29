@@ -7,14 +7,8 @@ import BotonConfirmar from "@/components/BotonConfirmar";
 import { numerarCuotas } from "@/lib/calc";
 import { formatFecha, mesDe, nombreMes } from "@/lib/fechas";
 import { plata } from "@/lib/format";
+import { nombreCuota, NOMBRE_TIPO } from "@/lib/historial";
 import type { PagoConDetalle } from "@/lib/types";
-
-const NOMBRE_TIPO: Record<string, string> = {
-  interes: "Interés del mes",
-  capital: "Entrega a cuenta",
-  cuota: "Cuota",
-  total: "Saldó todo",
-};
 
 const TODOS = "todos";
 
@@ -156,7 +150,7 @@ export default function ListaPagos({
                   </p>
                   <p className="truncate text-xs text-slate-600 dark:text-slate-400">
                     {numeros.has(pago.id)
-                      ? `Cuota ${numeros.get(pago.id)}${pago.prestamo?.cuotas_total ? ` de ${pago.prestamo.cuotas_total}` : ""}`
+                      ? nombreCuota(numeros.get(pago.id)!, pago.prestamo?.cuotas_total ?? null)
                       : (NOMBRE_TIPO[pago.tipo] ?? pago.tipo)}{" "}
                     · {formatFecha(pago.fecha)}
                   </p>
